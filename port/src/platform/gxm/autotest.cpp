@@ -13,6 +13,10 @@
 #include <fstream>
 #include <iomanip>
 #include <vector>
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#include <cerrno>
+#include <unistd.h>
+#endif
 
 namespace sk::gxm {
 namespace {
@@ -54,7 +58,7 @@ std::vector<PlacedEntity> SceneEntities(const Zone& zone, const EntityTypeTable&
     return entities;
 }
 
-enum class Trial { Indexed, ModelProjection, Vegetation };
+enum class Trial { Indexed, ModelProjection, Vegetation, FastPack, FusedPack, CutoutUv };
 
 struct Run {
     size_t scene;
@@ -62,7 +66,33 @@ struct Run {
     bool treatment;
 };
 
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+constexpr std::array<Run, 8> kRuns{{
+    {0, Trial::FusedPack, false}, {0, Trial::FusedPack, true},
+    {0, Trial::FusedPack, true}, {0, Trial::FusedPack, false},
+    {1, Trial::FusedPack, false}, {1, Trial::FusedPack, true},
+    {1, Trial::FusedPack, true}, {1, Trial::FusedPack, false},
+#else
 constexpr std::array<Run, 16> kRuns{{
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    {0, Trial::FusedPack, false}, {0, Trial::FusedPack, true},
+    {0, Trial::FusedPack, true}, {0, Trial::FusedPack, false},
+    {0, Trial::CutoutUv, false}, {0, Trial::CutoutUv, true},
+    {0, Trial::CutoutUv, true}, {0, Trial::CutoutUv, false},
+    {1, Trial::FusedPack, false}, {1, Trial::FusedPack, true},
+    {1, Trial::FusedPack, true}, {1, Trial::FusedPack, false},
+    {1, Trial::CutoutUv, false}, {1, Trial::CutoutUv, true},
+    {1, Trial::CutoutUv, true}, {1, Trial::CutoutUv, false},
+#elif defined(SK_VITA_GXM_PACK_FOLIAGE_AB)
+    {0, Trial::FastPack, false}, {0, Trial::FastPack, true},
+    {0, Trial::FastPack, true}, {0, Trial::FastPack, false},
+    {0, Trial::CutoutUv, false}, {0, Trial::CutoutUv, true},
+    {0, Trial::CutoutUv, true}, {0, Trial::CutoutUv, false},
+    {1, Trial::FastPack, false}, {1, Trial::FastPack, true},
+    {1, Trial::FastPack, true}, {1, Trial::FastPack, false},
+    {1, Trial::CutoutUv, false}, {1, Trial::CutoutUv, true},
+    {1, Trial::CutoutUv, true}, {1, Trial::CutoutUv, false},
+#else
     {0, Trial::Indexed, false}, {0, Trial::Indexed, true},
     {0, Trial::Indexed, true}, {0, Trial::Indexed, false},
     {0, Trial::ModelProjection, false}, {0, Trial::ModelProjection, true},
@@ -71,6 +101,8 @@ constexpr std::array<Run, 16> kRuns{{
     {1, Trial::Vegetation, false}, {1, Trial::Vegetation, true},
     {1, Trial::Vegetation, true}, {1, Trial::Vegetation, false},
     {2, Trial::Indexed, false}, {2, Trial::Indexed, true},
+#endif
+#endif
 }};
 
 const char* TrialName(Trial trial) {
@@ -78,6 +110,9 @@ const char* TrialName(Trial trial) {
         case Trial::Indexed: return "indexed";
         case Trial::ModelProjection: return "model_projection";
         case Trial::Vegetation: return "vegetation";
+        case Trial::FastPack: return "fast_pack";
+        case Trial::FusedPack: return "fused_pack";
+        case Trial::CutoutUv: return "cutout_uv";
     }
     return "";
 }
@@ -102,6 +137,13 @@ struct Sample {
 struct Workload {
     size_t triangles, batches;
     unsigned indices, drawCalls, vegetationBatches, vegetationTriangles;
+    size_t vertices, bytes;
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    unsigned cutoutUvBatches, cutoutUvTriangles;
+#endif
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    unsigned halfCutoutBatches, halfCutoutUvBatches;
+#endif
 };
 
 bool SameWorkload(const Workload& a, const Workload& b) {
@@ -109,6 +151,10 @@ bool SameWorkload(const Workload& a, const Workload& b) {
            a.indices == b.indices && a.drawCalls == b.drawCalls &&
            a.vegetationBatches == b.vegetationBatches &&
            a.vegetationTriangles == b.vegetationTriangles;
+}
+
+bool SameStaging(const Workload& a, const Workload& b) {
+    return a.vertices == b.vertices && a.bytes == b.bytes;
 }
 
 void Report(std::ostream& out, const Scene& scene, size_t runIndex, std::vector<Sample>& samples,
@@ -137,23 +183,57 @@ void Report(std::ostream& out, const Scene& scene, size_t runIndex, std::vector<
         << '\t' << workload.triangles << '\t' << workload.batches << '\t' << workload.drawCalls
         << '\t' << workload.vegetationBatches << '\t' << workload.vegetationTriangles;
     for (double total : stages) out << '\t' << total / n;
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    out << '\t' << workload.cutoutUvBatches << '\t' << workload.cutoutUvTriangles;
+#endif
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    double preparation = 0;
+    for (const auto& sample : samples) preparation += sample.timing.geometryStageMs;
+    out << '\t' << preparation / n << '\t' << workload.halfCutoutBatches
+        << '\t' << workload.halfCutoutUvBatches;
+#endif
     out << std::endl;
 }
 }
 
 int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    // Vita3K can retain trailing bytes from an existing report after open with truncation.
+    if (unlink(reportPath.c_str()) != 0 && errno != ENOENT) {
+        std::printf("GXM autotest: could not remove previous report %s (errno %d)\n",
+                    reportPath.c_str(), errno);
+        return 1;
+    }
+#endif
     std::ofstream out(reportPath);
     if (!out) {
         std::printf("GXM autotest: could not open %s\n", reportPath.c_str());
         return 1;
     }
-    out << "CONFIG\t460\t544\tMSAA2\tschema=2\twarm_s=" << kWarm.count()
+    out << "CONFIG\t460\t544\tMSAA2\t"
+#if defined(SK_VITA_GXM_COMBINED_RENDER)
+        << "schema=4\tcombined=1\tindexed=1\tmodel_projection_cache=1\tcutout_precision=mixed_fp16_fp32\t"
+#elif defined(SK_VITA_GXM_FUSED_FP16_AB)
+        << "schema=4\tindexed=1\tmodel_projection_cache=1\tcutout_precision=mixed_fp16_fp32\t"
+#elif defined(SK_VITA_GXM_PACK_FOLIAGE_AB)
+        << "schema=3\tindexed=1\tmodel_projection_cache=0\t"
+#else
+        << "schema=2\t"
+#endif
+        << "warm_s=" << kWarm.count()
         << "\tsample_s=" << kSample.count() << std::endl;
     out << "COLUMNS\tzone\tpose\ttrial\tmode\trun\tframes\telapsed_ms\tfps\tmean_ms\tp50_ms\tp95_ms"
            "\trender_ms\tdraw_ms\tpresent_ms\tstaged_vertices\tsubmitted_indices\tstaged_bytes"
            "\ttriangles\tbatches\tgxm_draw_calls\tvegetation_batches\tvegetation_triangles"
            "\tprior_wait_ms\tworld_art_ms\tvertex_pack_ms\tworld_draw_ms\tworld_end_ms"
-           "\toverlay_ms\tresolve_wait_ms\tcomposite_ms\tdisplay_end_ms\tswap_ms" << std::endl;
+           "\toverlay_ms\tresolve_wait_ms\tcomposite_ms\tdisplay_end_ms\tswap_ms"
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+           "\tcutout_uv_batches\tcutout_uv_triangles"
+#endif
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+           "\tgeometry_prepare_ms\thalf_cutout_batches\thalf_cutout_uv_batches"
+#endif
+        << std::endl;
     out << std::fixed << std::setprecision(3);
     EntityTypeTable types;
     ModelArchive models;
@@ -164,6 +244,7 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
     Window window(Backbuffer::kWidth, Backbuffer::kHeight, L"Shadowkey GXM Autotest");
     if (!window.GpuRendererActive()) {
         out << "ERROR\tgxm_init" << std::endl;
+        out.close();
         return 1;
     }
     Backbuffer hud;
@@ -210,6 +291,18 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
             }
             SetIndexedWorld(run.trial != Trial::Indexed || run.treatment);
             SetSkipVegetation(run.trial == Trial::Vegetation && run.treatment);
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+            SetFusedVertexPack(run.trial == Trial::FusedPack && run.treatment);
+#else
+            SetFastVertexPack(run.trial == Trial::FastPack && run.treatment);
+#endif
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+            SetCutoutUv(run.treatment);
+#else
+            SetCutoutUv(run.trial == Trial::CutoutUv && run.treatment);
+#endif
+#endif
             out << "START\t" << scene.zone << '\t' << scene.pose << '\t'
                 << TrialName(run.trial) << '\t' << (run.treatment ? 'B' : 'A')
                 << '\t' << runIndex + 1 << std::endl;
@@ -219,8 +312,18 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
         }
         const auto begin = Clock::now();
         renderer.RenderGpu(frame, kWidth, kHeight, zone, camera, entities, &models, {}, nullptr,
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+                           true);
+#else
                            run.trial == Trial::ModelProjection && run.treatment);
+#endif
         const auto rendered = Clock::now();
+#ifdef SK_VITA_GXM_FUSED_FP16_AB
+        PrepareGeometry(frame);
+        const auto drawStart = Clock::now();
+#else
+        const auto drawStart = rendered;
+#endif
         if (!Draw(frame)) {
             error = "gxm_draw";
             window.Close();
@@ -245,7 +348,15 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
         const auto timing = LastFrameTiming();
         const Workload workload{frame.triangleCount(), frame.batches.size(),
                                 geometry.indices, geometry.drawCalls,
-                                timing.vegetationBatches, timing.vegetationTriangles};
+                                timing.vegetationBatches, timing.vegetationTriangles,
+                                geometry.vertices, geometry.bytes,
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+                                timing.cutoutUvBatches, timing.cutoutUvTriangles,
+#endif
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+                                timing.halfCutoutBatches, timing.halfCutoutUvBatches,
+#endif
+        };
         if (!timing.presented) {
             error = "missing_stage_timing";
             window.Close();
@@ -256,7 +367,38 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
             window.Close();
             return;
         }
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+        const bool fusedPack = run.trial == Trial::FusedPack && run.treatment;
+        if (fusedPack != (timing.geometryStageMs > 0)) {
+            error = "geometry_prepare_inactive";
+            window.Close();
+            return;
+        }
+#endif
         const size_t mode = run.treatment;
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        const bool cutoutUv = run.treatment;
+#else
+        const bool cutoutUv = run.trial == Trial::CutoutUv && run.treatment;
+#endif
+        if ((!cutoutUv && (workload.cutoutUvBatches || workload.cutoutUvTriangles)) ||
+            (cutoutUv && (!workload.cutoutUvBatches || !workload.cutoutUvTriangles)) ||
+            workload.cutoutUvBatches > workload.vegetationBatches ||
+            workload.cutoutUvTriangles > workload.vegetationTriangles) {
+            error = "cutout_uv_coverage";
+            window.Close();
+            return;
+        }
+#endif
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+        if ((cutoutUv && workload.halfCutoutUvBatches != workload.cutoutUvBatches) ||
+            (!cutoutUv && (!workload.halfCutoutBatches || workload.halfCutoutUvBatches))) {
+            error = "cutout_half_inactive";
+            window.Close();
+            return;
+        }
+#endif
         if (!hasReference[mode]) {
             references[mode] = workload;
             hasReference[mode] = true;
@@ -273,14 +415,26 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
                              a.indices == b.indices + 3 * a.vegetationTriangles;
             } else {
                 comparable = SameWorkload(a, b);
+                if (run.trial == Trial::FastPack || run.trial == Trial::CutoutUv)
+                    comparable = comparable && SameStaging(a, b);
             }
         }
-        if (!SameWorkload(references[mode], workload) || !comparable) {
+        if (!SameWorkload(references[mode], workload) ||
+            !SameStaging(references[mode], workload) ||
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+            references[mode].cutoutUvBatches != workload.cutoutUvBatches ||
+            references[mode].cutoutUvTriangles != workload.cutoutUvTriangles ||
+#endif
+#if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+            references[mode].halfCutoutBatches != workload.halfCutoutBatches ||
+            references[mode].halfCutoutUvBatches != workload.halfCutoutUvBatches ||
+#endif
+            !comparable) {
             error = "workload_changed";
             window.Close();
             return;
         }
-        samples.push_back({Ms(presented - begin), Ms(rendered - begin), Ms(drawn - rendered),
+        samples.push_back({Ms(presented - begin), Ms(rendered - begin), Ms(drawn - drawStart),
                            Ms(presented - drawn), geometry, timing});
         if (elapsed < kSample) return;
         Report(out, scene, runIndex, samples, elapsed, workload);
@@ -293,9 +447,11 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
         out << "ERROR\t" << (error ? error : "interrupted") << '\t' << scene.zone
             << '\t' << scene.pose << '\t' << TrialName(run.trial)
             << '\t' << (run.treatment ? 'B' : 'A') << '\t' << runIndex + 1 << std::endl;
+        out.close();
         return 1;
     }
     out << "DONE\t" << kRuns.size() << std::endl;
+    out.close();
     return out ? 0 : 1;
 }
 }

@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/stat.h>
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -15,9 +15,11 @@
 #endif
 
 namespace sk {
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
 namespace {
-#ifdef SK_VITA_GXM_DRAW_ISOLATION
+#if defined(SK_VITA_GXM_COMBINED_RENDER)
+constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_combined_render.log";
+#elif defined(SK_VITA_GXM_DRAW_ISOLATION)
 constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_hd_gpu_draw_isolation.log";
 #else
 constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_hd_probe_cull.log";
@@ -247,6 +249,12 @@ extern "C" int __wrap_sceGxmDisplayQueueAddEntry(SceGxmSyncObject* oldBuffer,
 }
 
 void EndMeasuredFrame(RenderClock::time_point present) {
+    // The standalone renderer workload has its own timers and presents without
+    // opening a gameplay sample.
+    if (frameStart == RenderClock::time_point{}) {
+        stages = {};
+        return;
+    }
     ++frameNumber;
     if (previousPresent != RenderClock::time_point{}) {
         const FrameSample sample{frameNumber, frameFps, frameCovered, frameProbes,
@@ -256,6 +264,7 @@ void EndMeasuredFrame(RenderClock::time_point present) {
         const double adjusted = sample.interval - sample.gapEnqueue.diagnostic;
         if (!worst.number || adjusted > worst.interval - worst.gapEnqueue.diagnostic) worst = sample;
     }
+    frameStart = {};
     if (reportWindow == RenderClock::time_point{}) reportWindow = present;
     previousPresent = present;
     previousEnqueue = reportEnqueue;
@@ -269,6 +278,7 @@ void EndMeasuredFrame(RenderClock::time_point present) {
 
 void ResetMeasuredFrame() {
     FlushSlowFrame();
+    frameStart = {};
     previousPresent = {};
     reportWindow = {};
     tickStart = {};
@@ -285,7 +295,7 @@ void ShutdownRenderReport() {
 #endif
 
 void WriteRenderReport(const char* event, unsigned frames, double totalMs, const char* detail) {
-#if defined(SK_VITA_GXM_PROBE_CULL)
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     static const bool startedWorker = StartReportWorker();
     if (!startedWorker || reportThread < 0) return;
     const auto started = RenderClock::now();

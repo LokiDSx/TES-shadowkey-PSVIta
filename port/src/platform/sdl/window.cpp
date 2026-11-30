@@ -1,5 +1,5 @@
 #include "platform/sdl/window.h"
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
 #include "platform/sdl/render_report.h"
 #endif
 
@@ -496,11 +496,11 @@ void Window::RunMessageLoop(const IdleCallback& onIdle) {
         // Same reason as Win32's 1ms message wait: the tick callback returns
         // immediately whenever the fixed 40ms tick is not due, so without a
         // short sleep the loop spins a core flat out between frames.
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         const auto delayStarted = RenderClock::now();
 #endif
         SDL_Delay(1);
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         MeasureFrameStage(FrameStage::LoopDelay, RenderClock::now() - delayStarted);
 #endif
     }

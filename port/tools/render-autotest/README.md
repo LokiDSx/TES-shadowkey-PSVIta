@@ -16,3 +16,11 @@ The TSV starts with a `#HEADER` schema for each row type. Each map reports its l
 `MODEL` groups source placements by model archive ID. `OBJECT` identifies a placement by its zero-based index in the zone's parsed placements, its type ID and world coordinates. Both are ranked within a map by total emitted triangles. Peak triangle and area pose IDs refer to `POSE` rows in the same map. The number of emitting poses captures how often geometry reached the draw list, including triangles later covered by another object. Summed triangle area is viewport-clipped and can exceed the viewport area because triangles overlap. It excludes alpha testing, depth testing and MSAA. The renderer's base GXM backend expands three vertices per triangle into a 60-byte vertex format, so multiplying emitted triangles by 180 gives vertex staging bytes for that path.
 
 `host_submit_model_sum_ms` adds host elapsed time around the model submission step on the renderer's worker threads. It includes work on models that emit zero triangles. Workers may overlap. Host wall time and model timing vary between runs. The other fields are reproducible for a given build and data set. These runs use authored placements and animation frame zero, without loading a save, running scripts or evolving doors, enemies, or spawned effects. Actual Vita GPU timing and texture upload costs require a device run.
+
+## Vita benchmarks
+
+- [Combined gameplay A/B](vita-combined.md)
+
+- [Early geometry packing and mixed FP16 foliage A/B](vita-fused-fp16-ab.md)
+- [Vertex packing and foliage A/B](vita-pack-foliage-ab.md)
+- [Indexed geometry, model projection, and vegetation isolation A/B](vita-ab.md)

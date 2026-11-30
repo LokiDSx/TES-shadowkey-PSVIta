@@ -4,6 +4,9 @@
 #endif
 #include "assets/sprite_archive.h"
 #include "graphics/viewport.h"
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#include "render3d/band_pool.h"
+#endif
 #include "render3d/zone_renderer.h"
 #include "world/model_archive.h"
 #include "world/zone.h"
@@ -20,6 +23,8 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <new>
+#include <type_traits>
 
 namespace sk::gxm {
 namespace {
@@ -63,6 +68,16 @@ unsigned VertexCacheSlot(const GpuVertex& v) {
                          (bits[3] * 127u) ^ (bits[4] * 251u);
     return ((key ^ (key >> 16)) * 0x9e3779b1u) >> 24;
 }
+
+bool SameVertex(const GpuVertex& a, const GpuVertex& b) {
+    uint32_t lhs[8], rhs[8];
+    std::memcpy(lhs, &a, sizeof(lhs));
+    std::memcpy(rhs, &b, sizeof(rhs));
+    return ((lhs[0] ^ rhs[0]) | (lhs[1] ^ rhs[1]) |
+            (lhs[2] ^ rhs[2]) | (lhs[3] ^ rhs[3]) |
+            (lhs[4] ^ rhs[4]) | (lhs[5] ^ rhs[5]) |
+            (lhs[6] ^ rhs[6]) | (lhs[7] ^ rhs[7])) == 0;
+}
 #else
 constexpr unsigned kPoolBytes = 4 * 1024 * 1024;
 #endif
@@ -83,6 +98,61 @@ Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) 
     }
     return out;
 }
+
+struct VertexPackBatch {
+    explicit VertexPackBatch(const GpuBatch& batch)
+        : flash(float(batch.flashLevel)) {
+        if (batch.model) {
+            model = true;
+            kind = batch.kind == GpuBatch::Kind::Sky ? 2 : 1;
+            modelWidth = float(batch.model->width);
+            modelHeight = float(batch.model->height);
+        } else if (batch.sprite) {
+            sprite = true;
+            kind = 3;
+            blend = batch.blendMode == 1 ? batch.blendLevel * 0.25f : 1;
+        }
+    }
+
+    void Pack(Vertex& out, const GpuVertex& v, float width, float height) const {
+        const unsigned slot = v.params & 255;
+        out = {{2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
+               {v.uOverW, v.vOverW, v.invW},
+               {kind, model ? modelWidth : float(slot%16*128),
+                      model ? modelHeight : float(slot/16*128),
+                      sprite ? blend : float(128-(v.params>>16))},
+               {v.light, v.fog, float((v.params>>8)&3), flash}};
+    }
+
+    float kind = 0, modelWidth = 0, modelHeight = 0, blend = 0, flash;
+    bool model = false, sprite = false;
+};
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+struct GeometryStaging {
+    struct Job {
+        unsigned first, count;
+        VertexPackBatch pack;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+        unsigned uniqueCount = 0, packedFirst = 0, indexBase = 0;
+#endif
+    };
+    const GpuFrame* frame = nullptr;
+    size_t capacity = 0;
+    std::unique_ptr<Vertex[]> vertices;
+    std::vector<Job> jobs;
+    double ms = 0;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    struct DrawChunk {
+        unsigned first, packedFirst;
+        size_t firstJob;
+    };
+    std::vector<DrawChunk> draws;
+    std::unique_ptr<uint16_t[]> indices;
+    bool indexed = false;
+    unsigned vertexCount = 0;
+#endif
+};
+#endif
 #ifdef SK_VITA_GXM_HD
 constexpr auto worldMsaa = SCE_GXM_MULTISAMPLE_2X;
 
@@ -113,7 +183,7 @@ struct BatchArt {
     bool opaque = false;
 };
 
-#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
 bool IsVegetation(const Model& model) {
     // Resource IDs from the shipped models.txt. Check the skin separately.
     switch (model.archiveIndex) {
@@ -145,6 +215,18 @@ struct IsolationCounts {
 #endif
 
 struct State {
+    bool fastVertexPack = false;
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    unsigned long long stagingZoneSerial = 0;
+    double stagingTotalMs = 0;
+    unsigned stagedFrames = 0;
+    uint64_t cutoutUvBatchTotal = 0;
+    uint64_t cutoutUvTriangleTotal = 0;
+#endif
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    bool fuseVertexPack = false;
+    GeometryStaging staging;
+#endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     bool useIndexedWorld = false;
     GeometryStats geometryStats{};
@@ -158,6 +240,11 @@ struct State {
     };
     std::array<Shader, static_cast<size_t>(Pass::Count)> specialized;
     bool useSpecialized = false;
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    std::array<Shader, 2> cutoutUv;
+    bool useCutoutUv = false;
+    bool halfCutoutActive = false;
+#endif
 #ifdef SK_VITA_GXM_HALF_EXPERIMENT
     bool useRgb444 = false;
     bool reportedRgb444Fallback = false;
@@ -166,10 +253,10 @@ struct State {
         return specialized[static_cast<size_t>(pass)].fp;
     }
 #endif
-#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     bool skipVegetation = false;
 #endif
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     FrameTiming frameTiming{};
 #endif
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
@@ -229,12 +316,23 @@ void Fill(vita2d_texture* tex, Fn pixel) {
         for (unsigned x=0; x<vita2d_texture_get_width(tex); ++x) row[x] = pixel(x,y);
     }
 }
+vita2d_texture* CreateTexture(unsigned w, unsigned h, SceGxmTextureFormat format) {
+    auto* tex = vita2d_create_empty_texture_format(w, h, format);
+    if (tex) {
+        // Some libvita2d builds leave these render-target fields uninitialized
+        // for plain textures, but vita2d_free_texture still reads both fields.
+        tex->gxm_rtgt = nullptr;
+        tex->depth_UID = 0;
+    }
+    return tex;
+}
+
 bool Resize(Texture& tex, unsigned w, unsigned h, bool target = false,
             SceGxmTextureFormat format = rgba) {
     if (tex && vita2d_texture_get_width(tex.get())==w && vita2d_texture_get_height(tex.get())==h)
         return true;
     tex.reset(target ? vita2d_create_empty_texture_rendertarget(w,h,rgba)
-                     : vita2d_create_empty_texture_format(w,h,format));
+                     : CreateTexture(w,h,format));
     if (tex) vita2d_texture_set_filters(tex.get(),SCE_GXM_TEXTURE_FILTER_POINT,SCE_GXM_TEXTURE_FILTER_POINT);
     return bool(tex);
 }
@@ -294,7 +392,7 @@ bool UploadZone(const Zone& zone) {
     s.uploaded = false;
     s.skins.clear();
     s.sprites.clear();
-    if (!s.atlas) s.atlas.reset(vita2d_create_empty_texture_format(2048,2048,SCE_GXM_TEXTURE_FORMAT_U8_R));
+    if (!s.atlas) s.atlas.reset(CreateTexture(2048,2048,SCE_GXM_TEXTURE_FORMAT_U8_R));
 #ifdef SK_VITA_GXM_COMBINED_LUT
     if (!s.atlas || !Resize(s.palette, kSurfacePaletteWidth, kSurfacePaletteHeight) ||
         !Resize(s.fog, 256, 256)) return false;
@@ -417,7 +515,11 @@ bool Init() {
     state = std::make_unique<State>();
     auto& s = *state;
 #ifdef SK_VITA_GXM_INDEXED_WORLD
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    s.useIndexedWorld = true;
+#else
     s.useIndexedWorld = std::ifstream("ux0:/data/shadowkey/gxm-indexed-world").good();
+#endif
 #endif
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
@@ -459,7 +561,7 @@ bool Init() {
             const auto pass = static_cast<State::Pass>(i);
             const auto* blendInfo = pass == State::Pass::Billboard ? &blend : nullptr;
             const char* file = passFiles[i];
-#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+#if defined(SK_VITA_GXM_HALF_EXPERIMENT) || defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
             if (half && pass == State::Pass::Surface) file = "app0:world_f_surface_half.gxp";
             if (half && pass == State::Pass::Cutout) file = "app0:world_f_cutout_half.gxp";
 #endif
@@ -477,7 +579,7 @@ bool Init() {
         return true;
     };
     bool halfActive = false;
-#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+#if defined(SK_VITA_GXM_HALF_EXPERIMENT) || defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
     const bool halfRequested = specialize &&
         !std::ifstream("ux0:/data/shadowkey/no-gxm-half-shaders").good();
     halfActive = halfRequested && loadPasses(true);
@@ -488,6 +590,20 @@ bool Init() {
 #endif
     const bool loaded = halfActive || (specialize && loadPasses(false));
     s.useSpecialized = loaded;
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    s.halfCutoutActive = halfActive;
+    constexpr int cutoutSizes[] = {32, 64};
+    for (size_t i = 0; loaded && i < s.cutoutUv.size(); ++i) {
+        auto& shader = s.cutoutUv[i];
+        char file[64];
+        std::snprintf(file, sizeof(file), "app0:world_f_cutout_uv_%d_%s.gxp",
+                      cutoutSizes[i], halfActive ? "half" : "full");
+        if (shader.program.load(file)) {
+            sceGxmShaderPatcherCreateFragmentProgram(patcher, shader.program.id,
+                SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, worldMsaa, nullptr, s.vert.data(), &shader.fp);
+        }
+    }
+#endif
     WriteRenderReport("GXM shader specialization mode", 0, 0,
                       loaded ? " | requested on | active specialized" :
                       specialize ? " | requested on | shader unavailable, SKVR baseline active" :
@@ -504,7 +620,7 @@ bool Init() {
         s.opaqueFrag = {};
         return false;
     };
-#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+#if defined(SK_VITA_GXM_HALF_EXPERIMENT) || defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
     const bool halfOpaque = requested && halfActive && loadOpaque("app0:world_f_opaque_half.gxp");
     WriteRenderReport("GXM opaque shader precision mode", 0, 0,
                       halfOpaque ? " | mixed FP16/FP32" : " | SKVU shader selected");
@@ -534,10 +650,37 @@ bool Init() {
 #ifdef SK_VITA_GXM_COMBINED_LUT
     WriteRenderReport("GXM combined surface LUT", 0, 0, " | 256x1024 | palette and fog");
 #endif
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    const bool combinedRequested = std::ifstream("ux0:/data/shadowkey/gxm-combined-render").good();
+    const bool combinedReady = s.cutoutUv[0].fp && s.cutoutUv[1].fp;
+    s.fuseVertexPack = s.useCutoutUv = combinedRequested && combinedReady;
+    WriteRenderReport("GXM combined gameplay", 0, 0,
+                      !combinedRequested ? " | baseline | indexed" :
+                      combinedReady ? " | fused packing and cutout UV | indexed" :
+                                      " | baseline | indexed | cutout UV shader unavailable");
+#endif
     std::printf("Renderer: GXM world\n");
     return true;
 }
 bool Active() { return state && state->fp; }
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+bool CombinedGameplayActive() {
+    return state && state->fuseVertexPack && state->useCutoutUv;
+}
+std::size_t GeometryScratchBytes() {
+    if (!state) return 0;
+    const auto& stage = state->staging;
+    return stage.capacity * (sizeof(Vertex) + sizeof(uint16_t)) +
+           stage.jobs.capacity() * sizeof(GeometryStaging::Job) +
+           stage.draws.capacity() * sizeof(GeometryStaging::DrawChunk);
+}
+void ReleaseGeometryScratch() {
+    // Run waits for all workers and Draw copies the staging data to the GPU pool.
+    if (!state) return;
+    state->staging = {};
+    state->stagingZoneSerial = 0;
+}
+#endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
 void SetIndexedWorld(bool enabled) {
     if (state) state->useIndexedWorld = enabled;
@@ -546,10 +689,140 @@ GeometryStats LastGeometryStats() {
     return state ? state->geometryStats : GeometryStats{};
 }
 #endif
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+void SetFastVertexPack(bool enabled) {
+    if (state) state->fastVertexPack = enabled;
+}
+void SetFusedVertexPack(bool enabled) {
+    if (state) {
+        state->fuseVertexPack = enabled;
+        state->staging.frame = nullptr;
+    }
+}
+
+void PrepareGeometry(const GpuFrame& frame) {
+    if (!state || !state->fuseVertexPack) return;
+    const auto start = std::chrono::steady_clock::now();
+    auto& stage = state->staging;
+    stage.frame = nullptr;
+    const size_t vertexCount = frame.vertices.size();
+    size_t bytesPerVertex = sizeof(Vertex);
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    if (state->useIndexedWorld) bytesPerVertex += sizeof(uint16_t);
+#endif
+    if (vertexCount > (kPoolBytes - 1024) / bytesPerVertex) return;
+    if (vertexCount > stage.capacity) {
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        // Avoid retaining the previous zone's buffers while allocating larger ones.
+        stage.vertices.reset();
+        stage.indices.reset();
+        stage.capacity = 0;
+#endif
+        std::unique_ptr<Vertex[]> vertices(new (std::nothrow) Vertex[vertexCount]);
+        if (!vertices) return;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+        std::unique_ptr<uint16_t[]> indices(new (std::nothrow) uint16_t[vertexCount]);
+        if (!indices) return;
+        stage.indices = std::move(indices);
+#endif
+        stage.vertices = std::move(vertices);
+        stage.capacity = vertexCount;
+    }
+
+    constexpr unsigned kJobVertexLimit = 1536;  // Keep every job triangle aligned.
+    stage.jobs.clear();
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    stage.draws.clear();
+    stage.indexed = state->useIndexedWorld;
+#endif
+    for (const auto& batch : frame.batches) {
+        const VertexPackBatch pack(batch);
+        const unsigned end = batch.firstVertex + batch.vertexCount;
+        for (unsigned first = batch.firstVertex; first < end;) {
+            const unsigned drawEnd = first + std::min(kDrawVertexLimit, end - first);
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+            if (stage.indexed) stage.draws.push_back({first, 0, stage.jobs.size()});
+#endif
+            for (; first < drawEnd;) {
+                const unsigned count = std::min(kJobVertexLimit, drawEnd - first);
+                stage.jobs.push_back({first, count, pack});
+                first += count;
+            }
+        }
+    }
+
+    const float width = static_cast<float>(frame.width);
+    const float height = static_cast<float>(frame.height);
+    auto& pool = BandPool::Shared();
+    pool.Run(static_cast<int>(stage.jobs.size()), [&](int i) {
+        auto& job = stage.jobs[i];
+        const auto* source = frame.vertices.data() + job.first;
+        auto* dest = stage.vertices.get() + job.first;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+        if (stage.indexed) {
+            auto* indices = stage.indices.get() + job.first;
+            std::array<VertexCacheEntry, kVertexCacheSize> cache{};
+            unsigned uniqueCount = 0;
+            for (unsigned j = 0; j < job.count; ++j) {
+                const auto& vertex = source[j];
+                auto& entry = cache[VertexCacheSlot(vertex)];
+                if (!entry.source || !SameVertex(*entry.source, vertex)) {
+                    entry = {&vertex, static_cast<uint16_t>(uniqueCount)};
+                    job.pack.Pack(dest[uniqueCount++], vertex, width, height);
+                }
+                indices[j] = entry.index;
+            }
+            job.uniqueCount = uniqueCount;
+            return;
+        }
+#endif
+        for (unsigned j = 0; j < job.count; ++j)
+            job.pack.Pack(dest[j], source[j], width, height);
+    });
+
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    if (stage.indexed) {
+        unsigned nextVertex = 0;
+        for (size_t i = 0; i < stage.draws.size(); ++i) {
+            auto& draw = stage.draws[i];
+            draw.packedFirst = nextVertex;
+            const size_t end = i + 1 == stage.draws.size()
+                ? stage.jobs.size() : stage.draws[i + 1].firstJob;
+            for (size_t j = draw.firstJob; j < end; ++j) {
+                auto& job = stage.jobs[j];
+                job.packedFirst = nextVertex;
+                job.indexBase = nextVertex - draw.packedFirst;
+                nextVertex += job.uniqueCount;
+            }
+        }
+        // Shards share one draw. Rebase each shard's indices in its original
+        // triangle order. A draw has at most kDrawVertexLimit source vertices.
+        pool.Run(static_cast<int>(stage.jobs.size()), [&](int i) {
+            const auto& job = stage.jobs[i];
+            if (!job.indexBase) return;
+            auto* indices = stage.indices.get() + job.first;
+            for (unsigned j = 0; j < job.count; ++j)
+                indices[j] = static_cast<uint16_t>(indices[j] + job.indexBase);
+        });
+        stage.vertexCount = nextVertex;
+    }
+#endif
+    stage.frame = &frame;
+    stage.ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+}
 void SetSkipVegetation(bool enabled) {
     if (state) state->skipVegetation = enabled;
 }
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+void SetCutoutUv(bool enabled) {
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+    if (state) state->useCutoutUv = enabled;
+#else
+    (void)enabled;
+#endif
+}
+#endif
 FrameTiming LastFrameTiming() {
     return state ? state->frameTiming : FrameTiming{};
 }
@@ -559,6 +832,12 @@ void Shutdown() {
     vita2d_wait_rendering_done();
     auto* p=vita2d_get_shader_patcher();
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    for (auto& shader : state->cutoutUv) {
+        if (shader.fp) sceGxmShaderPatcherReleaseFragmentProgram(p, shader.fp);
+        if (shader.program.id) sceGxmShaderPatcherUnregisterProgram(p, shader.program.id);
+    }
+#endif
     for (auto& shader : state->specialized) {
         if (shader.fp) sceGxmShaderPatcherReleaseFragmentProgram(p, shader.fp);
         if (shader.program.id) sceGxmShaderPatcherUnregisterProgram(p, shader.program.id);
@@ -578,8 +857,33 @@ void Shutdown() {
 }
 bool Draw(const GpuFrame& frame) {
     auto& s = *state;
-#ifdef SK_VITA_GXM_AUTOTEST
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto frameStart = State::OpaqueClock::now();
+#endif
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    if (s.stagingZoneSerial != frame.zone->resourceSerial()) {
+        const bool changingZone = s.stagingZoneSerial != 0;
+        const auto scratchBefore = static_cast<unsigned>(GeometryScratchBytes());
+        ReleaseGeometryScratch();
+        s.stagingZoneSerial = frame.zone->resourceSerial();
+        if (changingZone) {
+            char detail[64];
+            std::snprintf(detail, sizeof(detail), " | bytes before %u | bytes after %u",
+                          scratchBefore, static_cast<unsigned>(GeometryScratchBytes()));
+            WriteRenderReport("GXM draw zone scratch release", 0, 0, detail);
+        }
+    }
+    PrepareGeometry(frame);
+#endif
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     s.frameTiming = {};
+    auto& stage = s.staging;
+    bool staged = stage.frame == &frame;
+    stage.frame = nullptr;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    staged = staged && stage.indexed == s.useIndexedWorld;
+#endif
+    if (staged) s.frameTiming.geometryStageMs = stage.ms;
 #endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     s.geometryStats = {};
@@ -587,10 +891,12 @@ bool Draw(const GpuFrame& frame) {
 #endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     s.drawReady = false;
-    const auto frameStart = State::OpaqueClock::now();
 #endif
 #ifdef SK_VITA_GXM_DIRECT
     const auto reuseStart = State::Clock::now();
+#endif
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    const auto reuseBegin = State::OpaqueClock::now();
 #endif
     vita2d_wait_rendering_done();
 #ifdef SK_VITA_GXM_DIRECT
@@ -624,7 +930,7 @@ bool Draw(const GpuFrame& frame) {
         art.push_back(Art(batch));
         if (!art.back().texture) return false;
     }
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     const auto artDone = State::OpaqueClock::now();
 #endif
     vita2d_pool_reset();
@@ -637,46 +943,95 @@ bool Draw(const GpuFrame& frame) {
     if (bytes+1024 > vita2d_pool_free_space()) return false;
     auto* vertices = static_cast<Vertex*>(vita2d_pool_memalign(bytes ? bytes : sizeof(Vertex),16));
     if (!vertices) return false;
+    auto packFrame = [&](auto fast) {
+        const float width = static_cast<float>(frame.width);
+        const float height = static_cast<float>(frame.height);
 #ifdef SK_VITA_GXM_INDEXED_WORLD
-    if (s.useIndexedWorld) {
-        auto* nextVertex = vertices;
-        // Reserve the worst-case vertex region so both streams can be written
-        // directly to GPU memory. Only the compacted prefix is used for draws.
-        auto* nextIndex = reinterpret_cast<uint16_t*>(vertices + frame.vertices.size());
-        for (const auto& b : frame.batches) {
-            for (unsigned j = 0; j < b.vertexCount;) {
-                const unsigned count = std::min(kDrawVertexLimit, b.vertexCount - j);
-                auto* chunkVertices = nextVertex;
-                s.indexedDraws.push_back({chunkVertices, nextIndex});
-                std::array<VertexCacheEntry, kVertexCacheSize> cache{};
-                for (unsigned k = 0; k < count; ++k) {
-                    const auto& v = frame.vertices[b.firstVertex + j + k];
-                    auto& entry = cache[VertexCacheSlot(v)];
-                    // Vertex attributes must compare bit-for-bit. A cache
-                    // collision only leads to packing the vertex again.
-                    if (!entry.source || std::memcmp(entry.source, &v, sizeof(v)) != 0) {
-                        entry = {&v, static_cast<uint16_t>(nextVertex - chunkVertices)};
-                        *nextVertex++ = PackVertex(v, b, frame.width, frame.height);
+        if (s.useIndexedWorld) {
+            auto* nextVertex = vertices;
+            // Reserve the worst-case vertex region so both streams can be written
+            // directly to GPU memory. Only the compacted prefix is used for draws.
+            auto* nextIndex = reinterpret_cast<uint16_t*>(vertices + frame.vertices.size());
+            for (const auto& b : frame.batches) {
+                VertexPackBatch pack(b);
+                for (unsigned j = 0; j < b.vertexCount;) {
+                    const unsigned count = std::min(kDrawVertexLimit, b.vertexCount - j);
+                    auto* chunkVertices = nextVertex;
+                    s.indexedDraws.push_back({chunkVertices, nextIndex});
+                    std::array<VertexCacheEntry, kVertexCacheSize> cache{};
+                    for (unsigned k = 0; k < count; ++k) {
+                        const auto& v = frame.vertices[b.firstVertex + j + k];
+                        auto& entry = cache[VertexCacheSlot(v)];
+                        // Vertex attributes must compare bit-for-bit. A cache
+                        // collision only leads to packing the vertex again.
+                        bool matches = false;
+                        if (entry.source) {
+                            if constexpr (decltype(fast)::value)
+                                matches = SameVertex(*entry.source, v);
+                            else
+                                matches = std::memcmp(entry.source, &v, sizeof(v)) == 0;
+                        }
+                        if (!matches) {
+                            entry = {&v, static_cast<uint16_t>(nextVertex - chunkVertices)};
+                            if constexpr (decltype(fast)::value)
+                                pack.Pack(*nextVertex, v, width, height);
+                            else
+                                *nextVertex = PackVertex(v, b, frame.width, frame.height);
+                            ++nextVertex;
+                        }
+                        *nextIndex++ = entry.index;
                     }
-                    *nextIndex++ = entry.index;
+                    j += count;
                 }
-                j += count;
             }
+            s.geometryStats.vertices = static_cast<unsigned>(nextVertex - vertices);
+            s.geometryStats.bytes = s.geometryStats.vertices * sizeof(Vertex) + indexBytes;
+        } else
+#endif
+        {
+            for (const auto& b : frame.batches) {
+                VertexPackBatch pack(b);
+                for (unsigned i = b.firstVertex; i < b.firstVertex + b.vertexCount; ++i) {
+                    if constexpr (decltype(fast)::value)
+                        pack.Pack(vertices[i], frame.vertices[i], width, height);
+                    else
+                        vertices[i] = PackVertex(frame.vertices[i], b, frame.width, frame.height);
+                }
+            }
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+            s.geometryStats.vertices = static_cast<unsigned>(frame.vertices.size());
+            s.geometryStats.bytes = static_cast<unsigned>(vertexBytes);
+#endif
         }
-        s.geometryStats.vertices = static_cast<unsigned>(nextVertex - vertices);
-        s.geometryStats.bytes = s.geometryStats.vertices * sizeof(Vertex) + indexBytes;
+    };
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    if (staged) {
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+        if (s.useIndexedWorld) {
+            auto* indices = reinterpret_cast<uint16_t*>(vertices + frame.vertices.size());
+            for (const auto& draw : stage.draws)
+                s.indexedDraws.push_back({vertices + draw.packedFirst, indices + draw.first});
+            for (const auto& job : stage.jobs)
+                std::memcpy(vertices + job.packedFirst, stage.vertices.get() + job.first,
+                            job.uniqueCount * sizeof(Vertex));
+            if (indexBytes) std::memcpy(indices, stage.indices.get(), indexBytes);
+            s.geometryStats.vertices = stage.vertexCount;
+            s.geometryStats.bytes = stage.vertexCount * sizeof(Vertex) + indexBytes;
+        } else
+#endif
+        {
+            if (vertexBytes) std::memcpy(vertices, stage.vertices.get(), vertexBytes);
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+            s.geometryStats.vertices = static_cast<unsigned>(frame.vertices.size());
+            s.geometryStats.bytes = static_cast<unsigned>(vertexBytes);
+#endif
+        }
     } else
 #endif
-    {
-        for (const auto& b : frame.batches) {
-            for (unsigned i = b.firstVertex; i < b.firstVertex + b.vertexCount; ++i)
-                vertices[i] = PackVertex(frame.vertices[i], b, frame.width, frame.height);
-        }
-#ifdef SK_VITA_GXM_INDEXED_WORLD
-        s.geometryStats.vertices = static_cast<unsigned>(frame.vertices.size());
-        s.geometryStats.bytes = static_cast<unsigned>(vertexBytes);
-#endif
-    }
+    if (s.fastVertexPack)
+        packFrame(std::true_type{});
+    else
+        packFrame(std::false_type{});
 #ifdef SK_VITA_GXM_HD
     auto* clear = static_cast<Vertex*>(vita2d_pool_memalign(3 * sizeof(Vertex), 16));
     if (!clear) return false;
@@ -773,7 +1128,7 @@ bool Draw(const GpuFrame& frame) {
         // Flash rows 0..13, like the fog texture, always return alpha one.
         const bool eligible = model && art[i].opaque && b.flashLevel < 14;
         const bool opaque = s.useOpaque && eligible;
-#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
         const bool vegetation = model && b.model && !art[i].opaque &&
                                 b.flashLevel < 14 && IsVegetation(*b.model);
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
@@ -781,7 +1136,7 @@ bool Draw(const GpuFrame& frame) {
 #else
         const bool skipDraw = vegetation && s.skipVegetation;
 #endif
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
         if (vegetation) {
             ++s.frameTiming.vegetationBatches;
             s.frameTiming.vegetationTriangles += b.vertexCount / 3;
@@ -821,8 +1176,24 @@ bool Draw(const GpuFrame& frame) {
                 fp = s.Fragment(State::Pass::Billboard);
                 break;
             case GpuBatch::Kind::Model:
-                if (!art[i].opaque && b.flashLevel < 14)
+                if (!art[i].opaque && b.flashLevel < 14) {
                     fp = s.Fragment(State::Pass::Cutout);
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+                    if (s.useCutoutUv && vegetation && !skipDraw && b.model->width == b.model->height) {
+                        const int size = b.model->width;
+                        if (size == 32 || size == 64) {
+                            if (auto* faster = s.cutoutUv[size == 64].fp) {
+                                fp = faster;
+                                if (s.halfCutoutActive) ++s.frameTiming.halfCutoutUvBatches;
+                                ++s.frameTiming.cutoutUvBatches;
+                                s.frameTiming.cutoutUvTriangles += b.vertexCount / 3;
+                            }
+                        }
+                    }
+                    if (!skipDraw && s.halfCutoutActive && fp == s.Fragment(State::Pass::Cutout))
+                        ++s.frameTiming.halfCutoutBatches;
+#endif
+                }
                 break;
             }
         }
@@ -845,7 +1216,7 @@ bool Draw(const GpuFrame& frame) {
             }
 #endif
             sceGxmSetVertexStream(ctx,0,stream);
-#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
             if (!skipDraw)
 #endif
             {
@@ -869,7 +1240,7 @@ bool Draw(const GpuFrame& frame) {
         s.displaySceneOpen = false;
     }
 #elif defined(SK_VITA_GXM_HD)
-#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_AUTOTEST)
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     const auto worldEndStart = State::OpaqueClock::now();
 #endif
     if (sceGxmEndScene(ctx, nullptr, nullptr) < 0) ok = false;
@@ -883,19 +1254,29 @@ bool Draw(const GpuFrame& frame) {
     if (ok) {
         const auto end = State::OpaqueClock::now();
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        s.frameStages[0] = ms(reuseDone - reuseBegin);
+        s.frameStages[1] = ms((submitStart - reuseDone) + (reuseBegin - frameStart));
+#else
         s.frameStages[0] = ms(reuseDone - frameStart);
         s.frameStages[1] = ms(submitStart - reuseDone);
+#endif
         s.frameStages[2] = ms(end - submitStart);
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
         s.frameTiming.priorWaitMs = s.frameStages[0];
         s.frameTiming.worldArtMs = ms(artDone - reuseDone);
         s.frameTiming.vertexPackMs = ms(submitStart - artDone);
         s.frameTiming.worldDrawMs = ms(worldEndStart - submitStart);
         s.frameTiming.worldEndMs = ms(end - worldEndStart);
 #endif
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        MeasureFrameStage(FrameStage::PriorWait, reuseDone - reuseBegin);
+        MeasureFrameStage(FrameStage::Prepare, (submitStart - reuseDone) + (reuseBegin - frameStart));
+#else
         MeasureFrameStage(FrameStage::PriorWait, reuseDone - frameStart);
         MeasureFrameStage(FrameStage::Prepare, submitStart - reuseDone);
+#endif
         MeasureFrameStage(FrameStage::WorldDraw, worldEndStart - submitStart);
         MeasureFrameStage(FrameStage::WorldEnd, end - worldEndStart);
 #endif
@@ -907,17 +1288,23 @@ bool Draw(const GpuFrame& frame) {
 }
 bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) {
     auto& s=*state;
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     s.frameTiming.presented = false;
+    s.staging.frame = nullptr;
 #endif
     const bool showScene = under || coveredHud;
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     if (!showScene) ResetMeasuredFrame();
 #endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     const auto presentStart = State::OpaqueClock::now();
     if (!showScene) {
         s.lastPresent = {};
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        s.stagingTotalMs = 0;
+        s.stagedFrames = 0;
+        s.cutoutUvBatchTotal = s.cutoutUvTriangleTotal = 0;
+#endif
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
         s.isolationTotals = {};
 #endif
@@ -1006,7 +1393,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
     }
 #endif
     blit(s.overlay.get());
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     if (showScene) MeasurePresentCalls(true);
 #endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
@@ -1024,13 +1411,13 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
     const auto endScene = State::OpaqueClock::now();
 #endif
     vita2d_swap_buffers();
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     if (showScene) MeasurePresentCalls(false);
 #endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     if (showScene && s.drawReady) {
         const auto done = State::OpaqueClock::now();
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         MeasureFrameStage(FrameStage::Overlay, resolveStart - presentStart);
         MeasureFrameStage(FrameStage::ResolveWait, resolveDone - resolveStart);
         MeasureFrameStage(FrameStage::Composite, hudDone - resolveDone);
@@ -1039,7 +1426,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
         EndMeasuredFrame(done);
 #endif
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
         s.frameTiming.overlayMs = ms(resolveStart - presentStart);
         s.frameTiming.resolveWaitMs = ms(resolveDone - resolveStart);
         s.frameTiming.compositeMs = ms(hudDone - resolveDone);
@@ -1057,6 +1444,12 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
             s.frameStages[8] = ms(done - s.lastPresent);
             for (size_t i = 0; i < s.stageTotals.size(); ++i) s.stageTotals[i] += s.frameStages[i];
             ++s.frames;
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+            s.stagedFrames += s.frameTiming.geometryStageMs > 0;
+            s.stagingTotalMs += s.frameTiming.geometryStageMs;
+            s.cutoutUvBatchTotal += s.frameTiming.cutoutUvBatches;
+            s.cutoutUvTriangleTotal += s.frameTiming.cutoutUvTriangles;
+#endif
             s.modelBatches += s.frameModelBatches;
             s.eligibleBatches += s.frameEligibleBatches;
             s.opaqueBatches += s.frameOpaqueBatches;
@@ -1078,8 +1471,24 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
                     t[3]/n,t[4]/n,t[5]/n,t[6]/n,t[7]/n,
                     s.opaqueBatches/n,s.eligibleBatches/n,s.modelBatches/n,
                     s.opaqueTris/n,s.eligibleTris/n,s.modelTris/n,s.coveredFrames,s.frames);
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+                WriteRenderReport("GXM gameplay (ms/frame)", s.frames,
+                                  t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7], details);
+                char combined[224];
+                std::snprintf(combined, sizeof(combined),
+                    " | %s | staging %.2f ms/frame | staged %u/%u | UV batches %.1f/frame | UV tris %.1f/frame | scratch %u bytes | software fallbacks %u total",
+                    CombinedGameplayActive() ? "combined" : "baseline",
+                    s.stagingTotalMs/n, s.stagedFrames, s.frames,
+                    s.cutoutUvBatchTotal/n, s.cutoutUvTriangleTotal/n,
+                    static_cast<unsigned>(GeometryScratchBytes()), s.failed);
+                WriteRenderReport("GXM combined gameplay geometry", s.frames, 0, combined);
+                s.stagingTotalMs = 0;
+                s.stagedFrames = 0;
+                s.cutoutUvBatchTotal = s.cutoutUvTriangleTotal = 0;
+#else
                 WriteRenderReport("GXM opaque A/B (ms/frame)", s.frames,
                                   t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7], details);
+#endif
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
                 const auto& vegetation = s.isolationTotals[0];
                 const auto& opaque = s.isolationTotals[1];

@@ -1,7 +1,7 @@
 #ifdef SK_VITA_GXM
 #include "platform/gxm/world.h"
 #endif
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
 #include "platform/gxm/autotest.h"
 #endif
 // M5: deepens the menu chain from M4's main-menu-only milestone --
@@ -4001,7 +4001,10 @@ int main(int argc, char** argv) {
     // beside the executable.
     const std::string userDirectory = UserDirectory();
 #ifdef SK_VITA_RENDER_REPORT
-#if defined(SK_VITA_GXM_PROBE_CULL)
+#if defined(SK_VITA_GXM_COMBINED_RENDER)
+    sk::WriteRenderReport("Render report", 0, 0,
+                          " | GXM gameplay A/B | indexed world, projection cache, probe culling, shared geometry and script index in both modes");
+#elif defined(SK_VITA_GXM_PROBE_CULL)
     sk::WriteRenderReport("Session started", 0, 0,
                           " | GXM HD probe cull | batched report writer");
 #elif defined(SK_VITA_GXM_DIRECT)
@@ -4045,11 +4048,28 @@ int main(int argc, char** argv) {
         "EnFrDeEsIt-26102004/system/apps/6r51";
 #endif
     const char* scriptRoot = argc > 1 ? argv[1] : defaultScriptRoot.c_str();
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_COMBINED_RENDER)
+    constexpr char autotestMarker[] = "/gxm-autotest-combined-render";
+#elif defined(SK_VITA_GXM_FUSED_FP16_AB)
+    constexpr char autotestMarker[] = "/gxm-autotest-fused-fp16";
+#elif defined(SK_VITA_GXM_PACK_FOLIAGE_AB)
+    constexpr char autotestMarker[] = "/gxm-autotest-pack-foliage";
+#else
+    constexpr char autotestMarker[] = "/gxm-autotest-ab";
+#endif
+    const std::string autotestPath = std::string(kVitaDataRoot) + autotestMarker;
+    if (std::ifstream(autotestPath)) {
+        const int result = sk::gxm::RunAutotest(scriptRoot, autotestPath + ".tsv");
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        sk::ShutdownRenderReport();
+#endif
+        return result;
+    }
 #ifdef SK_VITA_GXM_AUTOTEST
-    if (std::ifstream(std::string(kVitaDataRoot) + "/gxm-autotest-ab"))
-        return sk::gxm::RunAutotest(scriptRoot, std::string(kVitaDataRoot) + "/gxm-autotest-ab.tsv");
     const bool cacheVitaModelProjection =
         std::ifstream(std::string(kVitaDataRoot) + "/gxm-model-projection-cache").good();
+#endif
 #endif
 
     sk::StringTable strings;
@@ -5161,8 +5181,12 @@ int main(int argc, char** argv) {
     const bool fastGxmEnabled =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-fast").good();
 #ifdef SK_VITA_GXM_PROBE_CULL
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    constexpr bool cullProbeModels = true;
+#else
     const bool cullProbeModels =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-probe-cull").good();
+#endif
     const bool verifyProbeModels =
         std::ifstream(std::string(kVitaDataRoot) + "/gxm-probe-verify").good();
     sk::WriteRenderReport("GXM probe culling mode", 0, 0,
@@ -5171,8 +5195,12 @@ int main(int argc, char** argv) {
     constexpr bool cullProbeModels = false;
 #endif
 #ifdef SK_VITA_GXM_SHARED_GEOMETRY
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    constexpr bool shareGxmGeometry = true;
+#else
     const bool shareGxmGeometry =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-shared-geometry").good();
+#endif
     sk::WriteRenderReport("GXM shared geometry mode", 0, 0,
                           shareGxmGeometry ? " | enabled" : " | disabled");
 #endif
@@ -5588,7 +5616,7 @@ int main(int argc, char** argv) {
                                     const std::vector<sk::SpriteBillboard>& billboards) {
 #ifdef SK_VITA_GXM
         const auto gxmStart = std::chrono::steady_clock::now();
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         sk::BeginMeasuredFrame(gxmStart);
 #endif
 #ifdef SK_VITA_GXM_FAST
@@ -5632,10 +5660,12 @@ int main(int argc, char** argv) {
                                    &modelArchive, billboards
 #ifdef SK_VITA_GXM_SHARED_GEOMETRY
                                    , sharedGeometry
-#elif defined(SK_VITA_GXM_AUTOTEST)
+#elif defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
                                    , nullptr
 #endif
-#ifdef SK_VITA_GXM_AUTOTEST
+#if defined(SK_VITA_GXM_COMBINED_RENDER)
+                                   , true
+#elif defined(SK_VITA_GXM_AUTOTEST)
                                    , cacheVitaModelProjection
 #endif
             );
@@ -5644,7 +5674,7 @@ int main(int argc, char** argv) {
             geometryReady = std::chrono::steady_clock::now();
 #endif
             if (!sk::gxm::Draw(gpuFrame)) {
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
                 sk::ResetMeasuredFrame();
 #endif
                 return false;
@@ -5775,7 +5805,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef SK_VITA_GXM_FAST
         const auto hudReady = std::chrono::steady_clock::now();
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         sk::MeasureFrameStage(sk::FrameStage::Geometry, geometryReady - gxmStart);
         sk::MeasureFrameStage(sk::FrameStage::Layer, underlayReady - worldSubmitted);
         sk::MeasureFrameStage(sk::FrameStage::Hud, hudReady - underlayReady);
@@ -5783,7 +5813,7 @@ int main(int argc, char** argv) {
 #endif
         const bool presented = coveredHud ? window.PresentCoveredGpuScene(layer)
                                           : window.PresentGpuScene(layer, gpuUnder);
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         if (!presented) sk::ResetMeasuredFrame();
 #endif
         if (coveredHud && presented) wideSceneValid = false;
@@ -7214,10 +7244,13 @@ int main(int argc, char** argv) {
         if (stack.quitToMenuRequested() && !quitToMenuActive) {
 #ifdef SK_VITA_RENDER_REPORT
             writeRenderSummary("Return to menu");
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
             sk::ResetMeasuredFrame();
             sk::RequestRenderReportFlush();
 #endif
+#endif
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+            sk::gxm::ReleaseGeometryScratch();
 #endif
             quitToMenuActive = true;
             quitToMenuTick = 0;
@@ -7371,6 +7404,17 @@ int main(int argc, char** argv) {
             loadingScreenTick = 0;
             loadingScreenIsFirstZone = (gameZone == nullptr);
             loadingScreenZoneName = stack.requestedZone();
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+            const auto scratchBefore = static_cast<unsigned>(sk::gxm::GeometryScratchBytes());
+            sk::gxm::ReleaseGeometryScratch();
+            char scratchDetail[144];
+            std::snprintf(scratchDetail, sizeof(scratchDetail),
+                          " | zone %s | bytes before %u | bytes after %u",
+                          loadingScreenZoneName.c_str(), scratchBefore,
+                          static_cast<unsigned>(sk::gxm::GeometryScratchBytes()));
+            sk::WriteRenderReport("GXM zone transition scratch", 0, 0, scratchDetail);
+            sk::RequestRenderReportFlush();
+#endif
 #ifdef SK_VITA
             saveLoadStartedAt = stack.saveLoadStartedAt();
 #endif
@@ -7689,11 +7733,15 @@ int main(int argc, char** argv) {
 #endif
 #ifdef SK_VITA_INDEXED_MODEL_LOAD
                 sk::PlacementScriptIndex placementScriptIndex;
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+                constexpr bool usePlacementScriptIndex = true;
+#else
                 static const bool usePlacementScriptIndex = [] {
                     if (std::getenv("SK_DISABLE_PLACEMENT_SCRIPT_INDEX")) return false;
                     struct stat marker{};
                     return stat("ux0:data/shadowkey/no-placement-script-index", &marker) != 0;
                 }();
+#endif
 #endif
                 auto placementScript = [&](const sk::Zone::EntPlacement& e,
                                             const sk::EntityTypeDescriptor* desc) -> std::string {
@@ -12491,6 +12539,16 @@ int main(int argc, char** argv) {
         return true;
     };
 
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+    if (std::ifstream(std::string(kVitaDataRoot) + "/gxm-test-load-game03")) {
+        const auto startedAt = FrameClock::now();
+        const auto level = stack.LoadGameFromSlot(3);
+        sk::WriteRenderReport("GXM test game03 startup", 0, 0,
+                              level.empty() ? " | slot unavailable" : " | slot loaded");
+        if (!level.empty()) stack.RequestSavedGameZone(level, startedAt);
+    }
+#endif
+
     window.RunMessageLoop([&]() {
         if (window.ShouldClose()) return;
         pollGamepad();
@@ -12513,15 +12571,15 @@ int main(int argc, char** argv) {
 
         if (clock.PollTick()) {
             lastTickAt = FrameClock::now();
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
             const bool wasGameplay = tickWasGameplay;
 #endif
             tickWasGameplay = false;
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
             sk::BeginMeasuredTick(lastTickAt);
 #endif
             runTick();
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
             sk::EndMeasuredTick(FrameClock::now());
             if (wasGameplay && !tickWasGameplay) {
                 sk::ResetMeasuredFrame();
@@ -12564,7 +12622,7 @@ int main(int argc, char** argv) {
                 interpCamera.pitch = std::clamp(pitch, -sk::kMaxCameraPitch, sk::kMaxCameraPitch);
             }
         }
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         sk::MeasureFrameStage(sk::FrameStage::Interpolate, FrameClock::now() - now);
 #endif
         drawGameplayFrame(interpCamera, interpEntities, interpBillboards);
@@ -12574,11 +12632,11 @@ int main(int argc, char** argv) {
 
 #ifdef SK_VITA
 #ifdef SK_VITA_RENDER_REPORT
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     sk::ResetMeasuredFrame();
 #endif
     writeRenderSummary("Session ended");
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     sk::ShutdownRenderReport();
 #endif
 #endif

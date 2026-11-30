@@ -1,12 +1,12 @@
 #pragma once
 
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
 #include <chrono>
 #endif
 
 namespace sk {
 void WriteRenderReport(const char* event, unsigned frames, double totalMs, const char* detail = "");
-#ifdef SK_VITA_GXM_PROBE_CULL
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
 using RenderClock = std::chrono::steady_clock;
 enum class FrameStage {
     Geometry, PriorWait, Prepare, WorldDraw, WorldEnd, Layer, Hud,

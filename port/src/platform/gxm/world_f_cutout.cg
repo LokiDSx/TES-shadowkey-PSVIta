@@ -3,7 +3,13 @@ float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCO
             uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1,
             uniform sampler2D fog : TEXUNIT2) : COLOR {
     float2 uv = uvw.xy / uvw.z;
+#ifdef SK_VITA_GXM_CUTOUT_UV
+    // For the eligible power-of-two dimensions, scaling by the reciprocal
+    // preserves the half-texel offset exactly, including across negative wraps.
+    float2 coord = frac((trunc(uv) + 0.5) / SK_VITA_GXM_CUTOUT_UV);
+#else
     float2 coord = (frac(trunc(uv) / mat.yz) * mat.yz + 0.5) / mat.yz;
+#endif
 #ifdef SK_VITA_GXM_HALF
     // Point-sampled RGB444 channels recover integer nibbles in [0, 15].
     half4 color = (half4)tex2D(art, coord);
