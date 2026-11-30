@@ -43,10 +43,21 @@ public:
         width_ = width;
         height_ = height;
         pixels_.assign(static_cast<size_t>(width) * height, 0);
+        if (!coverage_.empty()) coverage_.assign(pixels_.size(), 0);
     }
 
     void Fill(uint16_t rgb565) {
         std::fill(pixels_.begin(), pixels_.end(), rgb565);
+        std::fill(coverage_.begin(), coverage_.end(), 255);
+    }
+
+    // The HUD uses explicit coverage so an opaque black texel stays opaque.
+    void ClearTransparent() { coverage_.assign(pixels_.size(), 0); }
+    uint8_t* CoverageRow(int y) {
+        return coverage_.empty() ? nullptr : coverage_.data() + static_cast<size_t>(y) * width_;
+    }
+    const uint8_t* CoverageRow(int y) const {
+        return coverage_.empty() ? nullptr : coverage_.data() + static_cast<size_t>(y) * width_;
     }
 
     uint16_t* Row(int y) { return pixels_.data() + static_cast<size_t>(y) * width_; }
@@ -55,7 +66,9 @@ public:
 
     void SetPixel(int x, int y, uint16_t rgb565) {
         if (x < 0 || x >= width_ || y < 0 || y >= height_) return;
-        pixels_[static_cast<size_t>(y) * width_ + x] = rgb565;
+        const size_t index = static_cast<size_t>(y) * width_ + x;
+        pixels_[index] = rgb565;
+        if (!coverage_.empty()) coverage_[index] = 255;
     }
 
     // Straight opaque-pixel copy of a decoded assets/sprite_archive.h
@@ -99,8 +112,7 @@ public:
                 if (dx < 0 || dx >= width_) continue;
                 const size_t si = static_cast<size_t>(sy) * sprite.width + static_cast<size_t>(sx);
                 if (!sprite.opaque[si]) continue;
-                pixels_[static_cast<size_t>(dy) * width_ + static_cast<size_t>(dx)] =
-                    ramp565[(sprite.pixels[si] >> 12) & 0xF];
+                SetPixel(dx, dy, ramp565[(sprite.pixels[si] >> 12) & 0xF]);
             }
         }
     }
@@ -109,6 +121,8 @@ public:
         for (int sy = 0; sy < sprite.height; ++sy) {
             int dy = y + sy;
             if (dy < 0 || dy >= height_) continue;
+            auto* coverage = CoverageRow(dy);
+            auto* row = Row(dy);
             for (int i = 0; i < srcW; ++i) {
                 int sx = srcX + i;
                 if (sx < 0 || sx >= sprite.width) continue;
@@ -116,13 +130,13 @@ public:
                 if (dx < 0 || dx >= width_) continue;
                 size_t si = static_cast<size_t>(sy) * sprite.width + static_cast<size_t>(sx);
                 if (!sprite.opaque[si]) continue;
-                uint16_t& dst = pixels_[static_cast<size_t>(dy) * width_ +
-                                        static_cast<size_t>(dx)];
+                uint16_t& dst = row[dx];
                 if (blend) {
                     dst = static_cast<uint16_t>(
                         (((sprite.pixels[si] & 0xf7de) + (dst & 0xf7de)) >> 1));
                 } else {
                     dst = sprite.pixels[si];
+                    if (coverage) coverage[dx] = 255;
                 }
             }
         }
@@ -132,6 +146,7 @@ private:
     int width_;
     int height_;
     std::vector<uint16_t> pixels_;
+    std::vector<uint8_t> coverage_;
 };
 
 // RGB565 packer from 8-bit-per-channel input, for placeholder/debug drawing.

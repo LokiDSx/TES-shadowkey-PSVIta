@@ -1763,6 +1763,9 @@ bool MenuExecutable::method(const skString& methodName, skRValueArray& args,
         // straight into the engine for exactly this purpose. A slot that
         // will not load falls back to the tutorial zone, which is what
         // this did unconditionally before a save format existed.
+#ifdef SK_VITA
+        const auto startedAt = std::chrono::steady_clock::now();
+#endif
         const std::string level = m_Stack.LoadGameFromSlot(args[0].intValue());
         if (level.empty()) {
             m_Stack.RequestGameStart("azra");
@@ -1771,7 +1774,11 @@ bool MenuExecutable::method(const skString& methodName, skRValueArray& args,
             // the starting inventory on its first call, which would pile
             // a club and a loaf on top of the inventory the save just
             // restored. Same reason M26's LoadLevel uses it.
+#ifdef SK_VITA
+            m_Stack.RequestSavedGameZone(level, startedAt);
+#else
             m_Stack.RequestZoneChange(level);
+#endif
         }
         return true;
     }

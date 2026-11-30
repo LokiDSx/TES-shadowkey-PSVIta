@@ -146,11 +146,23 @@ struct ViewLayout {
 inline void CopyColumnOut(const Backbuffer& wide, int x0, Backbuffer& native) {
     for (int y = 0; y < Backbuffer::kHeight; ++y) {
         std::copy_n(wide.Row(y) + x0, Backbuffer::kWidth, native.Row(y));
+        if (auto* dst = native.CoverageRow(y)) {
+            if (const auto* src = wide.CoverageRow(y))
+                std::copy_n(src + x0, Backbuffer::kWidth, dst);
+            else
+                std::fill_n(dst, Backbuffer::kWidth, 255);
+        }
     }
 }
 inline void CopyColumnIn(const Backbuffer& native, Backbuffer& wide, int x0) {
     for (int y = 0; y < Backbuffer::kHeight; ++y) {
         std::copy_n(native.Row(y), Backbuffer::kWidth, wide.Row(y) + x0);
+        if (auto* dst = wide.CoverageRow(y)) {
+            if (const auto* src = native.CoverageRow(y))
+                std::copy_n(src, Backbuffer::kWidth, dst + x0);
+            else
+                std::fill_n(dst + x0, Backbuffer::kWidth, 255);
+        }
     }
 }
 

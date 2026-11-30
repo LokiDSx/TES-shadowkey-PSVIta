@@ -492,8 +492,7 @@ void MenuStack::RequestGameStart(std::string zoneName) {
     // the four independent places that show the original grants nothing,
     // and where the dagger and Blaze actually come from (world pickups
     // placed in azra.ent).
-    m_GameStartRequested = true;
-    m_RequestedZone = std::move(zoneName);
+    RequestZoneChange(std::move(zoneName));
 }
 
 void MenuStack::ShowCredits() {

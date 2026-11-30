@@ -1,3 +1,9 @@
+#ifdef SK_VITA_GXM
+#include "platform/gxm/world.h"
+#endif
+#ifdef SK_VITA_GXM_AUTOTEST
+#include "platform/gxm/autotest.h"
+#endif
 // M5: deepens the menu chain from M4's main-menu-only milestone --
 // New Game -> character creation (choose character/race/portrait, name
 // entry) is now playable end to end through the menus, plus Load/Save/
@@ -30,6 +36,12 @@
 #include <set>
 #include <sstream>
 #include <string>
+#ifdef SK_VITA
+#include <unordered_map>
+#endif
+#ifdef SK_VITA_INDEXED_MODEL_LOAD
+#include "platform/sdl/placement_script_index.h"
+#endif
 #include <vector>
 #ifndef _WIN32
 #include <strings.h>  // strcasecmp
@@ -71,6 +83,9 @@
 #include "graphics/viewport.h"
 #ifdef SK_VITA
 #include "platform/sdl/console_tee.h"
+#ifdef SK_VITA_RENDER_REPORT
+#include "platform/sdl/render_report.h"
+#endif
 #include "platform/sdl/crash_report.h"
 #include "platform/sdl/exe_dir.h"
 #include "platform/sdl/gamepad.h"
@@ -3985,6 +4000,23 @@ int main(int argc, char** argv) {
     // what it was before: the log beside the current directory, the saves
     // beside the executable.
     const std::string userDirectory = UserDirectory();
+#ifdef SK_VITA_RENDER_REPORT
+#if defined(SK_VITA_GXM_PROBE_CULL)
+    sk::WriteRenderReport("Session started", 0, 0,
+                          " | GXM HD probe cull | batched report writer");
+#elif defined(SK_VITA_GXM_DIRECT)
+    sk::WriteRenderReport("Session started", 0, 0,
+                          " | GXM HD Direct submits world and HUD in one 2x display scene");
+#elif defined(SK_VITA_GXM_HD)
+    sk::WriteRenderReport("Session started", 0, 0,
+                          " | GXM HD timing includes world submission and software underlay; resolve wait is in display");
+#elif defined(SK_VITA_GXM)
+    sk::WriteRenderReport("Session started", 0, 0,
+                          " | GXM timing includes world submission, GPU wait and software underlay; excludes HUD and display");
+#else
+    sk::WriteRenderReport("Session started", 0, 0);
+#endif
+#endif
     sk::StartConsoleTeeLog(userDirectory.empty() ? std::string("shadowkey_port.log")
                                                  : userDirectory + "/shadowkey_port.log");
     // M36: right after the tee, so a crash report lands in the log too.
@@ -4013,6 +4045,12 @@ int main(int argc, char** argv) {
         "EnFrDeEsIt-26102004/system/apps/6r51";
 #endif
     const char* scriptRoot = argc > 1 ? argv[1] : defaultScriptRoot.c_str();
+#ifdef SK_VITA_GXM_AUTOTEST
+    if (std::ifstream(std::string(kVitaDataRoot) + "/gxm-autotest-ab"))
+        return sk::gxm::RunAutotest(scriptRoot, std::string(kVitaDataRoot) + "/gxm-autotest-ab.tsv");
+    const bool cacheVitaModelProjection =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-model-projection-cache").good();
+#endif
 
     sk::StringTable strings;
     if (!strings.Load(std::string(scriptRoot) + "/stringtable.eng")) {
@@ -4677,6 +4715,47 @@ int main(int argc, char** argv) {
     // "Loading..." case (loadingScreenIsFirstZone, gameZone still null
     // when the request came in) and every later "Travel to: <zone>" one.
     bool loadingScreenActive = false;
+#ifdef SK_VITA
+    std::chrono::steady_clock::time_point saveLoadStartedAt{};
+#endif
+#ifdef SK_VITA_RENDER_REPORT
+    struct LoadCounter {
+        std::chrono::steady_clock::duration elapsed{};
+        unsigned calls = 0;
+    };
+    struct LoadTimer {
+        LoadCounter* counter;
+        std::chrono::steady_clock::time_point start;
+        explicit LoadTimer(LoadCounter* target)
+            : counter(target), start(target ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{}) {}
+        ~LoadTimer() {
+            if (counter) {
+                counter->elapsed += std::chrono::steady_clock::now() - start;
+                ++counter->calls;
+            }
+        }
+    };
+    struct {
+        LoadCounter readState, scriptLookup, scriptOpen, serialRestore, scriptObject, init;
+        LoadCounter scriptIndex;
+        unsigned scriptIndexed = 0;
+        unsigned scriptFound = 0;
+        unsigned scriptProbeCacheHits = 0;
+        size_t uniqueScriptProbePaths = 0;
+        LoadCounter categories[33];
+        unsigned restored[33]{};
+        std::chrono::steady_clock::duration slowest{};
+        int slowestType = 0;
+        std::string slowestName;
+        std::chrono::steady_clock::time_point slotRestoredAt;
+        std::chrono::steady_clock::time_point zoneLoadStartedAt;
+        std::chrono::steady_clock::time_point zoneReadAt;
+        std::chrono::steady_clock::time_point zoneSetupAt;
+        std::chrono::steady_clock::time_point entitiesReadyAt;
+        std::chrono::steady_clock::time_point zoneReadyAt;
+    } saveLoadStages{};
+#endif
     int loadingScreenTick = 0;
     // M54: the same screen for screen mode 0x1f -- a script's own
     // QuitToMenu(). Separate latch from the loading screen's because the
@@ -5014,6 +5093,10 @@ int main(int argc, char** argv) {
     // -- it is also where the melee probes' object IDs come from -- and
     // reused for the frames the Frame Rate setting draws in between.
     sk::GpuFrame gpuFrame;
+#ifdef SK_VITA_GXM_FAST
+    sk::Backbuffer gpuHud, gpuHudColumn;
+    bool gpuUnderValid = false;
+#endif
     sk::Backbuffer gpuUnder;
     bool gpuUnderStale = true;
     auto syncGpuRenderer = [&]() {
@@ -5051,154 +5134,105 @@ int main(int argc, char** argv) {
         return sceneLayout.wide() ? wideLayer : backbuffer;
     };
 #ifdef SK_VITA
-    // Frame-time diagnostics drawn over the picture (Vita only -- a desktop
-    // build must look exactly as it always did). The log on the memory card
-    // is not reliable evidence of where a frame goes (it has been observed
-    // empty after a hard kill, stdout being fully buffered), so the numbers
-    // ride on screen instead.
-    //
-    // Six numbers, four lines (a native frame is 176px wide and 6px per
-    // glyph fits 29 characters -- one line clipped past the right edge):
-    //   FPS    real frames per second (EMA of the interval, vsync included)
-    //   LOOP   the interval minus everything measured below: scripts, input,
-    //          the loop itself. Large means the frame is NOT spent drawing.
-    //   REND   zoneRenderer.Render, every call since the last present -- the
-    //          software 3D raster, the part a GPU renderer would replace
-    //   PRE    the present call (upload + blit + vsync wait)
-    //   HUD    drawHudLayer: viewmodel, vitals bars, compass, captions
-    //   BUILD  FrameInterpolator::Build -- the interpolated frame's lists
-    //   TICK   the whole fixed 25Hz tick, for context only: its own render,
-    //          HUD and present are already counted above, so TICK is not a
-    //          part of the sum and must not be added to the other five.
-    // REND, PRE, HUD and BUILD accumulate across a present and are cleared
-    // after it, so together with LOOP they partition the interval.
-    // SK_VITA diagnostic: `splitrender` arms the zone renderer's native-size
-    // band split, which is what separates `record` (raycast, face build,
-    // transform, clip, project) from `raster` (the pixel work). Without it
-    // the native one-pass path interleaves the two and reports the whole
-    // frame as `record` alone, so REND's split cannot be read at all.
-    bool splitRenderArmed = false;
-#ifdef SK_VITA
     {
         std::ifstream splitProbe(std::string(kVitaDataRoot) + "/splitrender");
-        splitRenderArmed = splitProbe.good();
+        zoneRenderer.splitRender = splitProbe.good();
+#ifdef SK_VITA_RENDER_REPORT
+        std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
+        zoneRenderer.cullDistantAzraModels = !distanceProbe.good();
+        if (zoneRenderer.cullDistantAzraModels) {
+            sk::WriteRenderReport("Azra model distance enabled", 0, 0, " | 16 tiles plus model radius");
+        }
+#endif
     }
-    // Armed here rather than at the render sites: zoneRenderer outlives the
-    // probe and the flag only ever changes once, at startup.
-    zoneRenderer.splitRender = splitRenderArmed;
+    struct RenderTotals {
+        unsigned samples = 0;
+        double totalMs = 0;
+#ifdef SK_VITA_RENDER_REPORT
+        unsigned previousSamples = 0;
+        double previousTotalMs = 0;
+        std::chrono::steady_clock::time_point nextReport{};
+#endif
+    } softwareRender;
+#ifdef SK_VITA_GXM
+    RenderTotals gxmRender;
+#endif
+#ifdef SK_VITA_GXM_FAST
+    const bool fastGxmEnabled =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-fast").good();
+#ifdef SK_VITA_GXM_PROBE_CULL
+    const bool cullProbeModels =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-probe-cull").good();
+    const bool verifyProbeModels =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-probe-verify").good();
+    sk::WriteRenderReport("GXM probe culling mode", 0, 0,
+                          cullProbeModels ? " | optimized" : " | reference");
+#elif defined(SK_VITA_GXM_OPAQUE_MODELS)
+    constexpr bool cullProbeModels = false;
+#endif
+#ifdef SK_VITA_GXM_SHARED_GEOMETRY
+    const bool shareGxmGeometry =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-shared-geometry").good();
+    sk::WriteRenderReport("GXM shared geometry mode", 0, 0,
+                          shareGxmGeometry ? " | enabled" : " | disabled");
 #endif
     struct {
-        std::chrono::steady_clock::time_point lastPresent = std::chrono::steady_clock::now();
-        double intervalMs = 0;
-        double presentMs = 0;
-        double tickMs = 0;
-        double rendMs = 0;
-        double hudMs = 0;
-        double buildMs = 0;
-        // M131: the zone renderer's own split of REND, added the same way
-        // and reset with the rest. Zero unless `splitrender` is armed.
-        double recordMs = 0;
-        double rasterMs = 0;
-        // M141: the serial head of `record` (the visibility raycast plus the
-        // face build -- the part no worker pool can split) and the frame's
-        // triangle load. The times accumulate like the rest; the counts are
-        // per Render call, so the frame's last one wins.
-        double serialMs = 0;
-        int commandCount = 0;
-        int faceCount = 0;
-        int entityCount = 0;
-    } frameStats;
-    sk::Backbuffer statScratch;
-    auto presentCounted = [&](const sk::Backbuffer& frame) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const double dt =
-            std::chrono::duration<double, std::milli>(t0 - frameStats.lastPresent).count();
-        frameStats.lastPresent = t0;
-        // First sample is from startup, not from a frame: skip it.
-        if (dt > 0 && dt < 5000) {
-            frameStats.intervalMs =
-                frameStats.intervalMs <= 0 ? dt : frameStats.intervalMs * 0.9 + dt * 0.1;
+        std::chrono::steady_clock::time_point since{};
+        std::chrono::steady_clock::time_point last{};
+        std::array<double, 5> stages{};
+        unsigned frames = 0;
+        unsigned pickPasses = 0;
+        unsigned coveredFrames = 0;
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        double probeMs = 0.0;
+        double probeTraversalMs = 0.0;
+#endif
+    } fastGxmWindow;
+#endif
+    double recordTotalMs = 0;
+    double rasterTotalMs = 0;
+#ifdef SK_VITA_RENDER_REPORT
+    auto writeRenderSummary = [&](const char* event) {
+#ifdef SK_VITA_GXM
+        sk::WriteRenderReport(event, gxmRender.samples, gxmRender.totalMs, " | GXM world preparation");
+#endif
+        if (softwareRender.samples) {
+            sk::WriteRenderReport(event, softwareRender.samples, softwareRender.totalMs,
+                                  " | Software world render");
         }
-        statScratch = frame;
-        const double fps = frameStats.intervalMs > 0 ? 1000.0 / frameStats.intervalMs : 0.0;
-        // Everything the four stage timers did not account for: scripts,
-        // input, the loop itself. Clamped at zero -- PRE is measured from
-        // the *previous* present's start, so rounding can push the sum a
-        // hair past the interval.
-        double loop = frameStats.intervalMs - frameStats.rendMs - frameStats.hudMs -
-                      frameStats.buildMs - frameStats.presentMs;
-        if (loop < 0) loop = 0;
-        char line1[64];
-        char line2[64];
-        char line3[64];
-        char line4[64];
-        char line5[64];
-        char line6[64];
-        // Uppercase on purpose: the fallback font BitmapFont reaches for
-        // when the .gdr is missing has no lowercase glyphs at all, and the
-        // whole point is that these words be readable.
-        std::snprintf(line1, sizeof(line1), "FPS %4.1f  LOOP %4.1f", fps, loop);
-        std::snprintf(line2, sizeof(line2), "REND %4.1f  PRE %4.1f",
-                      frameStats.rendMs, frameStats.presentMs);
-        std::snprintf(line3, sizeof(line3), "HUD %4.1f  BUILD %4.1f",
-                      frameStats.hudMs, frameStats.buildMs);
-        std::snprintf(line4, sizeof(line4), "TICK %4.1f  %s", frameStats.tickMs,
-                      window.RendererName().c_str());
-        // M131: only on an armed split does REND break into its two halves;
-        // otherwise this line carries the split's own flag so the absence of
-        // the numbers reads as "not armed" rather than as "record is 0".
-        if (splitRenderArmed) {
-            // M141: SER is the record phase's serial head -- the visibility
-            // raycast and the face build, which run before the pool takes
-            // the transform/clip/project chunks. REC minus SER is the half
-            // the worker threads actually split.
-            std::snprintf(line5, sizeof(line5), "REC %4.1f RAS %4.1f SER %4.1f",
-                          frameStats.recordMs, frameStats.rasterMs, frameStats.serialMs);
-        } else {
-            std::snprintf(line5, sizeof(line5), "SPLIT OFF");
-        }
-        // M141: the frame's triangle load -- the primitives the chunks
-        // recorded, and the faces and entities the passes walked over.
-        std::snprintf(line6, sizeof(line6), "CMD %d F %d E %d", frameStats.commandCount,
-                      frameStats.faceCount, frameStats.entityCount);
-        const uint16_t statColor = sk::PackRGB565(255, 255, 64);
-        // A black plate under the text. The picture behind the counter is
-        // whatever the sky happens to be, and yellow on white is unreadable
-        // at six pixels a glyph -- the first builds of this overlay were
-        // reported back as "just the FPS", which is exactly what a player
-        // can pick out of it. Full width of the frame, tall enough for all
-        // six lines (y = 1, 10, 19, 28, 37, 46 plus a glyph's own height).
-        for (int row = 0; row < 55; ++row) {
-            for (int col = 0; col < statScratch.width(); ++col) {
-                statScratch.SetPixel(col, row, 0);
-            }
-        }
-        sk::BitmapFont::DrawString(statScratch, 2, 1, line1, statColor);
-        sk::BitmapFont::DrawString(statScratch, 2, 10, line2, statColor);
-        sk::BitmapFont::DrawString(statScratch, 2, 19, line3, statColor);
-        sk::BitmapFont::DrawString(statScratch, 2, 28, line4, statColor);
-        sk::BitmapFont::DrawString(statScratch, 2, 37, line5, statColor);
-        sk::BitmapFont::DrawString(statScratch, 2, 46, line6, statColor);
-        window.Present(statScratch);
-        frameStats.presentMs =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
-                .count();
-        // The stage timers are per-interval: what they just reported belongs
-        // to the frame on its way to the screen. TICK is deliberately kept --
-        // the last tick's cost stays visible on an iteration where no tick
-        // ran, which is exactly the common case above 25 FPS.
-        frameStats.rendMs = 0;
-        frameStats.hudMs = 0;
-        frameStats.buildMs = 0;
-        frameStats.recordMs = 0;
-        frameStats.rasterMs = 0;
-        frameStats.serialMs = 0;
-        frameStats.commandCount = 0;
-        frameStats.faceCount = 0;
-        frameStats.entityCount = 0;
     };
-#else
-    auto presentCounted = [&](const sk::Backbuffer& frame) { window.Present(frame); };
+#endif
+    auto reportSample = [&](RenderTotals& totals, double elapsedMs, float yaw, size_t primitives,
+                            const char* path, const char* primitiveLabel) {
+        ++totals.samples;
+        totals.totalMs += elapsedMs;
+#ifdef SK_VITA_RENDER_REPORT
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= totals.nextReport) {
+            char detail[192];
+            std::snprintf(detail, sizeof(detail),
+                          " | %s | recent mean %.2f ms | last yaw %.1f deg | %s %u",
+                          path, (totals.totalMs - totals.previousTotalMs) /
+                                    (totals.samples - totals.previousSamples),
+                          yaw * 57.29578, primitiveLabel, static_cast<unsigned>(primitives));
+            sk::WriteRenderReport("Gameplay", totals.samples, totals.totalMs, detail);
+            totals.previousSamples = totals.samples;
+            totals.previousTotalMs = totals.totalMs;
+            totals.nextReport = now + std::chrono::seconds(5);
+        }
+#endif
+    };
+    auto countRender = [&](std::chrono::steady_clock::time_point start, float yaw) {
+        const double elapsedMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - start).count();
+        const auto timings = zoneRenderer.lastTimings();
+        if (zoneRenderer.splitRender) {
+            recordTotalMs += timings.recordMs;
+            rasterTotalMs += timings.rasterMs;
+        }
+        reportSample(softwareRender, elapsedMs, yaw, timings.commandCount, "Software world render",
+                     "last recorded primitives");
+    };
 #endif
 
     // SK_VITA diagnostic: an empty `norender` file in the data root skips the
@@ -5240,9 +5274,9 @@ int main(int argc, char** argv) {
             frame = &hiResScene.Compose(sceneLayer());
         }
         sk_debug::ScopedTimer presentTimer("present");
-        presentCounted(*frame);
+        window.Present(*frame);
 #else
-        presentCounted(composited() ? hiResScene.Compose(sceneLayer()) : backbuffer);
+        window.Present(composited() ? hiResScene.Compose(sceneLayer()) : backbuffer);
 #endif
     };
     // M130: a full-screen 2D frame -- a menu, a loading screen, the credits
@@ -5317,7 +5351,7 @@ int main(int argc, char** argv) {
         const sk::Backbuffer& native = *nativePtr;
         const int width = currentViewWidth();
         if (width <= sk::Backbuffer::kWidth || native.width() != sk::Backbuffer::kWidth) {
-            presentCounted(native);
+            window.Present(native);
             return;
         }
         constexpr int kNear = 128, kFar = 64;  // of 256: beside the panel, at the edge
@@ -5359,7 +5393,7 @@ int main(int argc, char** argv) {
                                 level(d, width - rightStart));
             }
         }
-        presentCounted(menuWide);
+        window.Present(menuWide);
     };
     auto menuBackdropFor = [&](sk_bindings::MenuExecutable* menu) -> const sk::Backbuffer* {
         if (!menu || menu->backgroundId() < 0) return nullptr;
@@ -5379,8 +5413,8 @@ int main(int argc, char** argv) {
     // are native-only code (text, the automap) and belong in the middle --
     // draw into the Backbuffer holding the layer's middle 176 columns, which
     // is then put back.
-    auto drawHudLayer = [&](const sk::Camera& camera, bool overlays) {
-        sk::Backbuffer& layer = sceneLayer();
+    auto drawHudLayer = [&](sk::Backbuffer& layer, sk::Backbuffer& nativeColumn,
+                            const sk::Camera& camera, bool overlays) {
         // M79: **the viewmodel goes under the HUD, not over it.**
         // `FUN_10029cb0`'s in-game arm draws them in one fixed
         // order, and the viewmodel is first:
@@ -5466,11 +5500,11 @@ int main(int argc, char** argv) {
                                                    levelUpCaption || handCaption ||
                                                    !gameplayLabel.empty() ||
                                                    mpNoticeTicks > 0 || !statusLines.empty());
-        if (column) sk::CopyColumnOut(wideLayer, sceneLayout.centreX(), backbuffer);
+        if (column) sk::CopyColumnOut(layer, sceneLayout.centreX(), nativeColumn);
         // M57: last, over everything -- the map is an overlay, and
         // the game underneath it keeps running.
         if (gameMapOpen) {
-            RenderAutomapOverlay(backbuffer, *gameZone, gameExplored, camera,
+            RenderAutomapOverlay(nativeColumn, *gameZone, gameExplored, camera,
                                   spriteArchive, strings, stack.currentLevelName());
         }
         // Post-M120: **the "Level Up" prompt.** `FUN_10029cb0`, straight
@@ -5486,11 +5520,11 @@ int main(int argc, char** argv) {
             // text in its own colour, all centred on the screen.
             constexpr int kHandCaptionY = 0x8c;
             const int x = (sk::Backbuffer::kWidth - sk::BitmapFont::TextWidth(gameHandCaption)) / 2;
-            sk::BitmapFont::DrawString(backbuffer, x, kHandCaptionY + 1, gameHandCaption,
+            sk::BitmapFont::DrawString(nativeColumn, x, kHandCaptionY + 1, gameHandCaption,
                                         MenuColor444(0xb96));
-            sk::BitmapFont::DrawString(backbuffer, x, kHandCaptionY - 1, gameHandCaption,
+            sk::BitmapFont::DrawString(nativeColumn, x, kHandCaptionY - 1, gameHandCaption,
                                         MenuColor444(0xb96));
-            sk::BitmapFont::DrawString(backbuffer, x, kHandCaptionY, gameHandCaption,
+            sk::BitmapFont::DrawString(nativeColumn, x, kHandCaptionY, gameHandCaption,
                                         MenuColor444(0xfff));
         }
         if (levelUpCaption) {
@@ -5498,7 +5532,7 @@ int main(int argc, char** argv) {
             constexpr int kLevelUpCaptionY = 0xbe;
             const std::string caption = strings.Get(kLevelUpStringId);
             sk::BitmapFont::DrawString(
-                backbuffer, (sk::Backbuffer::kWidth - sk::BitmapFont::TextWidth(caption)) / 2,
+                nativeColumn, (sk::Backbuffer::kWidth - sk::BitmapFont::TextWidth(caption)) / 2,
                 kLevelUpCaptionY, caption, MenuColor444(0xfff));
         }
         // M95: `EnableCoords()` -- `FUN_1002c104`, drawn straight
@@ -5512,29 +5546,29 @@ int main(int argc, char** argv) {
             char coords[32];
             std::snprintf(coords, sizeof(coords), "%d %d",
                           static_cast<int>(gameCamera.x), static_cast<int>(gameCamera.y));
-            sk::BitmapFont::DrawString(backbuffer, 0x14, 0x14, coords,
+            sk::BitmapFont::DrawString(nativeColumn, 0x14, 0x14, coords,
                                         sk::PackRGB565(255, 255, 255));
         }
         for (const StatusLine& line : statusLines) {
             const uint16_t white = MenuColor444(0xfff);
             if (!line.sign.empty()) {
-                sk::BitmapFont::DrawString(backbuffer, 7, line.y, line.sign, white);
+                sk::BitmapFont::DrawString(nativeColumn, 7, line.y, line.sign, white);
             }
-            sk::BitmapFont::DrawString(backbuffer, 0xf, line.y, line.text, white);
+            sk::BitmapFont::DrawString(nativeColumn, 0xf, line.y, line.text, white);
         }
         if (!gameplayLabel.empty()) {
             // M131: `FUN_1002acd4` -- the engine's text box, centred between
             // x=10 and x=166 at y=30, wrapped at 25 characters. See
             // simkin_bindings/use_prompt.h.
-            sk::DrawTextBox(backbuffer, gameplayLabel, sk_bindings::kUsePromptX,
+            sk::DrawTextBox(nativeColumn, gameplayLabel, sk_bindings::kUsePromptX,
                             sk_bindings::kUsePromptY, sk_bindings::kUsePromptRight,
                             gameplayLabelColor, sk::TextBoxAlign::Centre,
                             sk_bindings::kUsePromptWrapChars, sk::BitmapFont::Face::SmallItalic);
         } else if (mpNoticeTicks > 0 && !mpNotice.empty()) {
             // M129: a multiplayer notice -- the other player left, or fell.
-            sk::BitmapFont::DrawString(backbuffer, 4, 34, mpNotice, MenuColor444(0xfff));
+            sk::BitmapFont::DrawString(nativeColumn, 4, 34, mpNotice, MenuColor444(0xfff));
         }
-        if (column) sk::CopyColumnIn(backbuffer, wideLayer, sceneLayout.centreX());
+        if (column) sk::CopyColumnIn(nativeColumn, layer, sceneLayout.centreX());
     };
     // M129: the gameplay frame on the graphics card. Returns false when the
     // card could not draw or present it, and the caller draws in software.
@@ -5552,8 +5586,18 @@ int main(int argc, char** argv) {
     auto drawGameplayFrameGpu = [&](const sk::Camera& camera,
                                     const std::vector<sk::PlacedEntity>& entities,
                                     const std::vector<sk::SpriteBillboard>& billboards) {
+#ifdef SK_VITA_GXM
+        const auto gxmStart = std::chrono::steady_clock::now();
+#ifdef SK_VITA_GXM_PROBE_CULL
+        sk::BeginMeasuredFrame(gxmStart);
+#endif
+#ifdef SK_VITA_GXM_FAST
+        auto geometryReady = gxmStart;
+#endif
+#else
         sk::D3D11Renderer* gpu = window.gpu();
         if (!gpu) return false;
+#endif
         const sk::PcSettings& pc = pcSettings.settings();
         sceneLayout.width = currentViewWidth();
         sceneScale = 1;
@@ -5564,40 +5608,322 @@ int main(int argc, char** argv) {
                                                           sk::Backbuffer::kHeight);
         int sceneW = 0, sceneH = 0;
         sk::GpuSceneSizeFor(pc, sceneLayout.width, view.width, view.height, &sceneW, &sceneH);
+#ifdef SK_VITA_GXM_HD
+        if (!sceneLayout.wide()) {
+            // Original 11:13 at the Vita display height, rounded down.
+            sceneW = 460;
+            sceneH = 544;
+        }
+#endif
         zoneRenderer.fogPercent = pc.fogPercent();
+#ifdef SK_VITA_GXM_SHARED_GEOMETRY
+        sk::ZoneRenderer::FramePreparation preparation;
+        auto* sharedGeometry = shareGxmGeometry && sceneW == 460 && sceneH == 544 &&
+            fastGxmEnabled && stack.player().hurtTimer() <= 0 &&
+            (gpuUnderStale || gpuHud.width() != sceneLayout.width || gpuUnderValid)
+            ? &preparation : nullptr;
+#endif
         {
 #if SK_DEBUG_SUITE
             sk_debug::Count("render.frames");
             sk_debug::ScopedTimer renderTimer("render3d");
 #endif
             zoneRenderer.RenderGpu(gpuFrame, sceneW, sceneH, *gameZone, camera, entities,
-                                   &modelArchive, billboards);
+                                   &modelArchive, billboards
+#ifdef SK_VITA_GXM_SHARED_GEOMETRY
+                                   , sharedGeometry
+#elif defined(SK_VITA_GXM_AUTOTEST)
+                                   , nullptr
+#endif
+#ifdef SK_VITA_GXM_AUTOTEST
+                                   , cacheVitaModelProjection
+#endif
+            );
+#ifdef SK_VITA_GXM
+#ifdef SK_VITA_GXM_FAST
+            geometryReady = std::chrono::steady_clock::now();
+#endif
+            if (!sk::gxm::Draw(gpuFrame)) {
+#ifdef SK_VITA_GXM_PROBE_CULL
+                sk::ResetMeasuredFrame();
+#endif
+                return false;
+            }
+#else
             if (!gpu->DrawScene(gpuFrame, pc.smoothTextures() ? sk::D3D11Renderer::Filter::Smooth
                                                               : sk::D3D11Renderer::Filter::Original)) {
                 return false;
             }
+#endif
         }
+#ifdef SK_VITA_GXM_FAST
+        const auto worldSubmitted = std::chrono::steady_clock::now();
+        bool probesUpdated = false;
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        double probeMs = 0.0;
+        double probeTraversalMs = 0.0;
+#endif
+        // The hurt slash needs the software underlay for its RGB565 average.
+        const bool coveredHud = fastGxmEnabled && stack.player().hurtTimer() <= 0;
+        sk::Backbuffer& layer = coveredHud ? gpuHud : sceneLayer();
+        sk::Backbuffer& nativeColumn =
+            coveredHud ? (sceneLayout.wide() ? gpuHudColumn : gpuHud) : backbuffer;
+        if (coveredHud) {
+            if (gpuUnderStale || gpuHud.width() != sceneLayout.width || gpuUnderValid) {
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+#ifdef SK_VITA_GXM_PROBE_CULL
+                const auto readProbeIds = [&] {
+                    std::array<unsigned, 5> ids{};
+                    for (int i = 0; i < static_cast<int>(ids.size()); ++i)
+                        ids[i] = zoneRenderer.ObjectIdAt(88, 104 + 20 * i);
+                    return ids;
+                };
+                double otherTraversalMs = 0.0;
+                std::array<unsigned, 5> otherIds{};
+                if (verifyProbeModels) {
+                    zoneRenderer.RenderObjectProbes(sceneLayout.width, *gameZone, camera, entities,
+                        &modelArchive, &otherTraversalMs, !cullProbeModels
+#ifdef SK_VITA_GXM_SHARED_GEOMETRY
+                        , cullProbeModels ? nullptr : sharedGeometry
+#endif
+                    );
+                    otherIds = readProbeIds();
+                }
+#endif
+                const auto probeStart = std::chrono::steady_clock::now();
+                zoneRenderer.RenderObjectProbes(sceneLayout.width, *gameZone, camera, entities,
+                                                &modelArchive, &probeTraversalMs, cullProbeModels
+#ifdef SK_VITA_GXM_SHARED_GEOMETRY
+                                                , verifyProbeModels && !cullProbeModels
+                                                      ? nullptr : sharedGeometry
+#endif
+                );
+                probeMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - probeStart).count();
+#ifdef SK_VITA_GXM_PROBE_CULL
+                if (verifyProbeModels) {
+                    const auto activeIds = readProbeIds();
+                    const auto& reference = cullProbeModels ? otherIds : activeIds;
+                    const auto& optimized = cullProbeModels ? activeIds : otherIds;
+                    char detail[224];
+                    std::snprintf(detail, sizeof(detail),
+                        " | %s | reference [%u,%u,%u,%u,%u] %.3f ms | optimized [%u,%u,%u,%u,%u] %.3f ms",
+                        reference == optimized ? "match" : "MISMATCH",
+                        reference[0], reference[1], reference[2], reference[3], reference[4],
+                        cullProbeModels ? otherTraversalMs : probeTraversalMs,
+                        optimized[0], optimized[1], optimized[2], optimized[3], optimized[4],
+                        cullProbeModels ? probeTraversalMs : otherTraversalMs);
+                    sk::WriteRenderReport("GXM probe comparison", 1, probeTraversalMs, detail);
+                    if (reference != optimized && cullProbeModels) {
+                        zoneRenderer.RenderObjectProbes(sceneLayout.width, *gameZone, camera,
+                            entities, &modelArchive, nullptr, false);
+                    }
+                }
+#endif
+#else
+                zoneRenderer.RenderObjectProbes(sceneLayout.width, *gameZone, camera, entities,
+                                                &modelArchive, nullptr, false
+#ifdef SK_VITA_GXM_SHARED_GEOMETRY
+                                                , sharedGeometry
+#endif
+                );
+#endif
+                probesUpdated = true;
+                gpuUnderStale = false;
+            }
+            gpuUnderValid = false;
+            gpuHud.Resize(sceneLayout.width, sk::Backbuffer::kHeight);
+            gpuHud.ClearTransparent();
+            if (sceneLayout.wide()) gpuHudColumn.ClearTransparent();
+        } else
+#else
         sk::Backbuffer& layer = sceneLayer();
-        layer.Resize(sceneLayout.width, sk::Backbuffer::kHeight);
-        if (gpuUnderStale || gpuUnder.width() != layer.width() ||
-            gpuUnder.height() != layer.height()) {
-            zoneRenderer.Render(layer, *gameZone, camera, entities, &modelArchive, billboards);
-            gpuUnder = layer;
-            gpuUnderStale = false;
-        } else {
-            layer = gpuUnder;
+        sk::Backbuffer& nativeColumn = backbuffer;
+#endif
+        {
+            layer.Resize(sceneLayout.width, sk::Backbuffer::kHeight);
+            if (gpuUnderStale || gpuUnder.width() != layer.width() ||
+                gpuUnder.height() != layer.height()
+#ifdef SK_VITA_GXM_FAST
+                || !gpuUnderValid
+#endif
+            ) {
+                zoneRenderer.Render(layer, *gameZone, camera, entities, &modelArchive, billboards);
+                gpuUnder = layer;
+                gpuUnderStale = false;
+#ifdef SK_VITA_GXM_FAST
+                gpuUnderValid = true;
+#endif
+            } else {
+                layer = gpuUnder;
+            }
         }
-        drawHudLayer(camera, /*overlays=*/true);
-        if (sceneLayout.wide()) sk::CopyColumnOut(wideLayer, sceneLayout.centreX(), backbuffer);
+#ifdef SK_VITA_GXM
+        const auto underlayReady = std::chrono::steady_clock::now();
+        const double gxmElapsedMs =
+            std::chrono::duration<double, std::milli>(underlayReady - gxmStart).count();
+#endif
+        drawHudLayer(layer, nativeColumn, camera, /*overlays=*/true);
+#ifdef SK_VITA_GXM_FAST
+        if (!coveredHud && sceneLayout.wide())
+#else
+        if (sceneLayout.wide())
+#endif
+            sk::CopyColumnOut(wideLayer, sceneLayout.centreX(), backbuffer);
 #if SK_DEBUG_SUITE
         sk_debug::ScopedTimer presentTimer("present");
 #endif
-        return window.PresentGpuScene(layer, gpuUnder);
+#ifdef SK_VITA_GXM_FAST
+        const auto hudReady = std::chrono::steady_clock::now();
+#ifdef SK_VITA_GXM_PROBE_CULL
+        sk::MeasureFrameStage(sk::FrameStage::Geometry, geometryReady - gxmStart);
+        sk::MeasureFrameStage(sk::FrameStage::Layer, underlayReady - worldSubmitted);
+        sk::MeasureFrameStage(sk::FrameStage::Hud, hudReady - underlayReady);
+        sk::SetMeasuredFrameMode(pc.frameRate(), coveredHud, probesUpdated);
+#endif
+        const bool presented = coveredHud ? window.PresentCoveredGpuScene(layer)
+                                          : window.PresentGpuScene(layer, gpuUnder);
+#ifdef SK_VITA_GXM_PROBE_CULL
+        if (!presented) sk::ResetMeasuredFrame();
+#endif
+        if (coveredHud && presented) wideSceneValid = false;
+        if (presented) {
+            const auto presentDone = std::chrono::steady_clock::now();
+            auto& windowStats = fastGxmWindow;
+            if (windowStats.frames && gxmStart - windowStats.last >= std::chrono::seconds(2))
+                windowStats = {};
+            if (!windowStats.frames) windowStats.since = gxmStart;
+            windowStats.last = presentDone;
+            const std::chrono::steady_clock::time_point points[] = {
+                gxmStart, geometryReady, worldSubmitted, underlayReady, hudReady, presentDone,
+            };
+            double frameMs = 0;
+            for (size_t i = 0; i < windowStats.stages.size(); ++i) {
+                const double stageMs =
+                    std::chrono::duration<double, std::milli>(points[i + 1] - points[i]).count();
+                windowStats.stages[i] += stageMs;
+                frameMs += windowStats.stages[i];
+            }
+            ++windowStats.frames;
+            windowStats.pickPasses += probesUpdated;
+            windowStats.coveredFrames += coveredHud;
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+            windowStats.probeMs += probeMs;
+            windowStats.probeTraversalMs += probeTraversalMs;
+#endif
+            const auto duration = presentDone - windowStats.since;
+            if (duration >= std::chrono::seconds(5)) {
+                const double n = windowStats.frames;
+                const auto& ms = windowStats.stages;
+                char detail[216];
+                std::snprintf(detail, sizeof(detail),
+                    " | fps %.2f | geometry %.2f | GXM draw %.2f | probes/layer %.2f | HUD %.2f | present %.2f | covered %u | probes %u",
+                    n / std::chrono::duration<double>(duration).count(), ms[0] / n, ms[1] / n,
+                    ms[2] / n, ms[3] / n, ms[4] / n, windowStats.coveredFrames, windowStats.pickPasses);
+                sk::WriteRenderReport("GXM Fast stages (ms/frame)", windowStats.frames, frameMs, detail);
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+                std::snprintf(detail, sizeof(detail),
+                    " | probes %.3f | layer %.3f | probe setup %.3f | probe traversal %.3f | probe passes %u",
+                    windowStats.probeMs / n, (ms[2] - windowStats.probeMs) / n,
+                    (windowStats.probeMs - windowStats.probeTraversalMs) / n,
+                    windowStats.probeTraversalMs / n, windowStats.pickPasses);
+                sk::WriteRenderReport("GXM Fast probe split (ms/frame)", windowStats.frames,
+                                      ms[2], detail);
+#endif
+                windowStats = {};
+            }
+        }
+#else
+        const bool presented = window.PresentGpuScene(layer, gpuUnder);
+#endif
+#ifdef SK_VITA_GXM
+        if (presented) {
+            reportSample(gxmRender, gxmElapsedMs, camera.yaw, gpuFrame.triangleCount(),
+                         "GXM world preparation", "last submitted triangles");
+        }
+#endif
+        return presented;
     };
+#ifdef SK_VITA_RENDER_REPORT
+    auto reportSaveLoadPresented = [&]() {
+        if (saveLoadStartedAt == std::chrono::steady_clock::time_point{} ||
+            saveLoadStages.zoneReadyAt == std::chrono::steady_clock::time_point{}) return;
+        const auto presentedAt = std::chrono::steady_clock::now();
+        const auto ms = [](auto duration) {
+            return std::chrono::duration<double, std::milli>(duration).count();
+        };
+        const double elapsedMs = ms(presentedAt - saveLoadStartedAt);
+        char detail[512];
+        std::snprintf(detail, sizeof(detail),
+            " | slot selection to present %.2f ms | stages (ms): slot restore %.2f"
+            " | loading screen and wait %.2f | zone load %.2f | zone setup %.2f"
+            " | entities and saved state %.2f | zone init %.2f | ready to present %.2f",
+            elapsedMs, ms(saveLoadStages.slotRestoredAt - saveLoadStartedAt),
+            ms(saveLoadStages.zoneLoadStartedAt - saveLoadStages.slotRestoredAt),
+            ms(saveLoadStages.zoneReadAt - saveLoadStages.zoneLoadStartedAt),
+            ms(saveLoadStages.zoneSetupAt - saveLoadStages.zoneReadAt),
+            ms(saveLoadStages.entitiesReadyAt - saveLoadStages.zoneSetupAt),
+            ms(saveLoadStages.zoneReadyAt - saveLoadStages.entitiesReadyAt),
+            ms(presentedAt - saveLoadStages.zoneReadyAt));
+        saveLoadStartedAt = {};
+        sk::WriteRenderReport("Saved game first gameplay present", 0, 0, detail);
+        const auto& stages = saveLoadStages;
+        const auto accounted = stages.readState.elapsed + stages.scriptLookup.elapsed +
+                               stages.serialRestore.elapsed + stages.scriptObject.elapsed +
+                               stages.init.elapsed;
+        std::snprintf(detail, sizeof(detail),
+            " | read state %.2f (%u) | script lookup %.2f (%u)"
+            " | lookup file probes %.2f (%u attempts, %u found)"
+            " | probe cache %u hits, %u unique paths, %u requests"
+            " | directory index %.2f (%u scans, %u resolved)"
+            " | script I/O, parse and construct %.2f (%u) | object Init %.2f (%u)"
+            " | apply saved state %.2f (%u) | other %.2f",
+            ms(stages.readState.elapsed), stages.readState.calls,
+            ms(stages.scriptLookup.elapsed), stages.scriptLookup.calls,
+            ms(stages.scriptOpen.elapsed), stages.scriptOpen.calls, stages.scriptFound,
+            stages.scriptProbeCacheHits, static_cast<unsigned>(stages.uniqueScriptProbePaths),
+            stages.scriptOpen.calls + stages.scriptIndexed + stages.scriptProbeCacheHits,
+            ms(stages.scriptIndex.elapsed), stages.scriptIndex.calls, stages.scriptIndexed,
+            ms(stages.scriptObject.elapsed), stages.scriptObject.calls,
+            ms(stages.init.elapsed), stages.init.calls,
+            ms(stages.serialRestore.elapsed), stages.serialRestore.calls,
+            ms(stages.entitiesReadyAt - stages.zoneSetupAt - accounted));
+        sk::WriteRenderReport("Saved game entity load split (ms)", 0, 0, detail);
+        std::array<unsigned, 33> categoryOrder{};
+        unsigned totalEntities = 0;
+        unsigned restoredEntities = 0;
+        for (unsigned i = 0; i < categoryOrder.size(); ++i) {
+            categoryOrder[i] = i;
+            totalEntities += stages.categories[i].calls;
+            restoredEntities += stages.restored[i];
+        }
+        std::sort(categoryOrder.begin(), categoryOrder.end(), [&](unsigned a, unsigned b) {
+            return stages.categories[a].elapsed > stages.categories[b].elapsed;
+        });
+        size_t used = static_cast<size_t>(std::snprintf(detail, sizeof(detail),
+            " | processed %u, restored %u | slowest type %d %.2f ms name %.48s"
+            " | top categories (placed/restored/ms)",
+            totalEntities, restoredEntities, stages.slowestType, ms(stages.slowest),
+            stages.slowestName.c_str()));
+        for (unsigned j = 0; j < 6 && used < sizeof(detail); ++j) {
+            const unsigned i = categoryOrder[j];
+            const auto& category = stages.categories[i];
+            if (!category.calls) continue;
+            used += static_cast<size_t>(std::snprintf(detail + used, sizeof(detail) - used,
+                " | %d (%u/%u/%.2f)",
+                i == 32 ? -1 : static_cast<int>(i), category.calls - stages.restored[i],
+                stages.restored[i], ms(category.elapsed)));
+        }
+        sk::WriteRenderReport("Saved game entity categories (ms)", 0, 0, detail);
+    };
+#endif
     auto drawGameplayFrame = [&](const sk::Camera& camera,
                                  const std::vector<sk::PlacedEntity>& entities,
                                  const std::vector<sk::SpriteBillboard>& billboards) {
-        if (window.GpuRendererActive() && drawGameplayFrameGpu(camera, entities, billboards)) {
+        if (!skipWorldRender && window.GpuRendererActive() && drawGameplayFrameGpu(camera, entities, billboards)) {
+#ifdef SK_VITA_RENDER_REPORT
+            reportSaveLoadPresented();
+#endif
             return;
         }
         sk::Backbuffer& scene = beginScene();
@@ -5622,32 +5948,13 @@ int main(int argc, char** argv) {
         }
         endScene();
 #ifdef SK_VITA
-        // This is where the in-game frame is actually drawn: the tick's own
-        // render is the fallback path, and on the Vita the interpolated
-        // frame between ticks does the work -- which is why the first
-        // version of this counter reported REND 0.0 in the middle of play.
-        frameStats.rendMs += std::chrono::duration<double, std::milli>(
-                                 std::chrono::steady_clock::now() - rendT0)
-                                 .count();
-        // M131: the renderer's own split, if the call actually ran one.
-        {
-            const auto t = zoneRenderer.lastTimings();
-            frameStats.recordMs += t.recordMs;
-            frameStats.rasterMs += t.rasterMs;
-            frameStats.serialMs += t.serialMs;
-            frameStats.commandCount = t.commandCount;
-            frameStats.faceCount = t.faceCount;
-            frameStats.entityCount = t.entityCount;
-        }
-        const auto hudT0 = std::chrono::steady_clock::now();
+        if (!skipWorldRender) countRender(rendT0, camera.yaw);
 #endif
-        drawHudLayer(camera, /*overlays=*/true);
-#ifdef SK_VITA
-        frameStats.hudMs += std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - hudT0)
-                                .count();
-#endif
+        drawHudLayer(sceneLayer(), backbuffer, camera, /*overlays=*/true);
         presentScene();
+#ifdef SK_VITA_RENDER_REPORT
+        reportSaveLoadPresented();
+#endif
     };
 
     // One 40ms engine tick: input, simulation, scripts -- and, at the
@@ -6905,6 +7212,13 @@ int main(int argc, char** argv) {
         // No banner: the real draw gates that on `mode == 3 || mode == 10`
         // and a quit travels to no named zone.
         if (stack.quitToMenuRequested() && !quitToMenuActive) {
+#ifdef SK_VITA_RENDER_REPORT
+            writeRenderSummary("Return to menu");
+#ifdef SK_VITA_GXM_PROBE_CULL
+            sk::ResetMeasuredFrame();
+            sk::RequestRenderReportFlush();
+#endif
+#endif
             quitToMenuActive = true;
             quitToMenuTick = 0;
             stack.ClearQuitToMenuRequest();
@@ -6984,6 +7298,9 @@ int main(int argc, char** argv) {
             inGame = false;
             gamePausedForMenu = false;
             loadingScreenActive = false;
+#ifdef SK_VITA
+            saveLoadStartedAt = {};
+#endif
 
             // `FUN_10024c8c(this, "menu")` -- the quit thread reloads the
             // front end's own manifests by name. "menu" is a real
@@ -7044,9 +7361,8 @@ int main(int argc, char** argv) {
         // M26: real loading screen -- see RenderLoadingScreen()'s comment.
         // Latches loadingScreenActive the instant a request comes in
         // (initial game start or a real Level.LoadLevel() transition,
-        // MenuStack::RequestZoneChange()) and renders a fixed run of
-        // staged frames before the actual (synchronous, effectively
-        // instant) zone-load work below ever runs.
+        // MenuStack::RequestZoneChange()) and presents the loading screen
+        // before the synchronous zone-load work below.
         if (stack.gameStartRequested() && !loadingScreenActive && mpInterceptZoneChange()) {
             return;  // M129: a client asks the host to travel instead of loading
         }
@@ -7055,23 +7371,35 @@ int main(int argc, char** argv) {
             loadingScreenTick = 0;
             loadingScreenIsFirstZone = (gameZone == nullptr);
             loadingScreenZoneName = stack.requestedZone();
+#ifdef SK_VITA
+            saveLoadStartedAt = stack.saveLoadStartedAt();
+#endif
+#ifdef SK_VITA_RENDER_REPORT
+            saveLoadStages = {};
+            saveLoadStages.slotRestoredAt = stack.saveSlotRestoredAt();
+#endif
         }
         if (loadingScreenActive) {
             // M54: the stage list moved to engine/screen_mode.h, beside
             // the quit screen's own and the mode table both belong to.
             constexpr int kNumStages = sk::kLoadProgressStageCount;
-            int percent = sk::kLoadProgressStages[(std::min)(loadingScreenTick, kNumStages - 1)];
-            std::string bannerText =
-                loadingScreenIsFirstZone
-                    ? strings.Get(3820)  // "Loading..."
-                    : strings.Get(3950) + ZoneDisplayName(strings, loadingScreenZoneName);  // "Travel to: <zone>"
-            RenderLoadingScreen(backbuffer, spriteArchive, bannerText, percent,
-                                loadingBannerPulse);
-            loadingBannerPulse = (loadingBannerPulse + 1) % kLoadingBannerPulseSteps;
-            presentMenu(backbuffer, false);
-            ++loadingScreenTick;
-            if (loadingScreenTick <= kNumStages) {
-                return;
+            bool quickSaveLoad = false;
+#ifdef SK_VITA
+            quickSaveLoad = saveLoadStartedAt != std::chrono::steady_clock::time_point{};
+#endif
+            // Let Vita present the loading screen for one tick before
+            // restoring a slot. The staged animation delays the actual load.
+            if (!quickSaveLoad || loadingScreenTick == 0) {
+                int percent = sk::kLoadProgressStages[(std::min)(loadingScreenTick, kNumStages - 1)];
+                std::string bannerText =
+                    loadingScreenIsFirstZone
+                        ? strings.Get(3820)  // "Loading..."
+                        : strings.Get(3950) + ZoneDisplayName(strings, loadingScreenZoneName);  // "Travel to: <zone>"
+                RenderLoadingScreen(backbuffer, spriteArchive, bannerText, percent,
+                                    loadingBannerPulse);
+                loadingBannerPulse = (loadingBannerPulse + 1) % kLoadingBannerPulseSteps;
+                presentMenu(backbuffer, false);
+                if (++loadingScreenTick <= kNumStages) return;
             }
             loadingScreenActive = false;
             // Post-M120: `FUN_1006c31c` writes the level being left into
@@ -7094,7 +7422,13 @@ int main(int argc, char** argv) {
             stack.SetCurrentLevelName(stack.requestedZone());
             stack.ClearGameStartRequest();
             auto zone = std::make_unique<sk::Zone>();
+#ifdef SK_VITA_RENDER_REPORT
+            if (quickSaveLoad) saveLoadStages.zoneLoadStartedAt = std::chrono::steady_clock::now();
+#endif
             if (zone->Load(scriptRoot, stack.requestedZone())) {
+#ifdef SK_VITA_RENDER_REPORT
+                if (quickSaveLoad) saveLoadStages.zoneReadAt = std::chrono::steady_clock::now();
+#endif
                 // Real per-zone icon set (docs/GRAPHICS_FORMAT.md) --
                 // <zone>_sprites.txt includes the same item-icon cluster
                 // (ItemExecutable::SetIcon() ids 209-218) every zone
@@ -7216,6 +7550,9 @@ int main(int argc, char** argv) {
                 // `mgr+0x48`). Before any placement's Init() runs, so a
                 // script that opens a menu during the load still counts.
                 stack.SetMenuActive(false);
+#ifdef SK_VITA_RENDER_REPORT
+                if (quickSaveLoad) saveLoadStages.zoneSetupAt = std::chrono::steady_clock::now();
+#endif
 
                 // Resolve every placed .ent record to a model archive
                 // index via entities.txt -- same two-step chain the real
@@ -7331,8 +7668,36 @@ int main(int argc, char** argv) {
                 // pure scenery the same field is only a label ("rock",
                 // "footlocker"). Falls back to the entities.txt name, i.e.
                 // exactly what every branch below used to do.
+#ifdef SK_VITA_RENDER_REPORT
+#define SK_LOAD_TIMER(phase) LoadTimer loadTimer(quickSaveLoad ? &saveLoadStages.phase : nullptr)
+#else
+#define SK_LOAD_TIMER(phase)
+#endif
+                auto probePlacementScript = [&](const std::string& full) {
+                    SK_LOAD_TIMER(scriptOpen);
+                    std::ifstream probe(full, std::ios::binary);
+                    const bool found = probe.good();
+#ifdef SK_VITA_RENDER_REPORT
+                    if (quickSaveLoad && found) ++saveLoadStages.scriptFound;
+#endif
+                    return found;
+                };
+#ifdef SK_VITA
+                // Use the exact path passed to the existing file probe. Both
+                // outcomes are valid only for this zone load.
+                std::unordered_map<std::string, bool> placementScriptProbes;
+#endif
+#ifdef SK_VITA_INDEXED_MODEL_LOAD
+                sk::PlacementScriptIndex placementScriptIndex;
+                static const bool usePlacementScriptIndex = [] {
+                    if (std::getenv("SK_DISABLE_PLACEMENT_SCRIPT_INDEX")) return false;
+                    struct stat marker{};
+                    return stat("ux0:data/shadowkey/no-placement-script-index", &marker) != 0;
+                }();
+#endif
                 auto placementScript = [&](const sk::Zone::EntPlacement& e,
                                             const sk::EntityTypeDescriptor* desc) -> std::string {
+                    SK_LOAD_TIMER(scriptLookup);
                     auto toFullPath = [&](const std::string& rel) {
                         std::string p = rel;
                         std::replace(p.begin(), p.end(), '\\', '/');
@@ -7341,8 +7706,38 @@ int main(int argc, char** argv) {
                     if (!e.scriptPath.empty()) {
                         std::string full = toFullPath(e.scriptPath);
                         if (!HasRealScript(full)) full += ".s";
-                        std::ifstream probe(full, std::ios::binary);
-                        if (probe.good()) return full;
+#ifdef SK_VITA
+                        auto [entry, inserted] = placementScriptProbes.try_emplace(full, false);
+                        if (inserted) {
+#ifdef SK_VITA_INDEXED_MODEL_LOAD
+                            if (usePlacementScriptIndex) {
+                                auto result = placementScriptIndex.probe(
+                                    scriptRoot, full.substr(std::strlen(scriptRoot) + 1),
+                                    [&](auto scan) {
+                                        SK_LOAD_TIMER(scriptIndex);
+                                        scan();
+                                    });
+                                if (result.has_value()) {
+                                    entry->second = *result;
+#ifdef SK_VITA_RENDER_REPORT
+                                    if (quickSaveLoad) ++saveLoadStages.scriptIndexed;
+#endif
+                                } else {
+                                    entry->second = probePlacementScript(full);
+                                }
+                            } else
+#endif
+                            {
+                                entry->second = probePlacementScript(full);
+                            }
+                        }
+#ifdef SK_VITA_RENDER_REPORT
+                        if (quickSaveLoad && !inserted) ++saveLoadStages.scriptProbeCacheHits;
+#endif
+                        if (entry->second) return full;
+#else
+                        if (probePlacementScript(full)) return full;
+#endif
                     }
                     if (desc && HasRealScript(desc->name)) return toFullPath(desc->name);
                     return std::string();
@@ -7387,8 +7782,11 @@ int main(int argc, char** argv) {
                 if (const std::vector<uint8_t>* savedBytes =
                         stack.FindLevelState(stack.requestedZone())) {
                     sk::SaveStream savedStream;
-                    savedStream.Reset(*savedBytes);
-                    savedLevel.Read(savedStream, savedKindForType);
+                    {
+                        SK_LOAD_TIMER(readState);
+                        savedStream.Reset(*savedBytes);
+                        savedLevel.Read(savedStream, savedKindForType);
+                    }
                     restoringLevel = !savedStream.failed();
                     std::printf("shadowkey-port: %s.dat -- %s (%zu saved entities)\n",
                                 stack.requestedZone().c_str(),
@@ -7473,6 +7871,7 @@ int main(int argc, char** argv) {
                     placements.push_back({e, nullptr});
                 }
                 if (restoringLevel) {
+                    SK_LOAD_TIMER(serialRestore);
                     // FUN_1002f934 / FUN_10071f2c: the level object first.
                     std::vector<sk::Zone::TileChange> journal;
                     for (const sk::SavedLevelObject::TileChange& c : savedLevel.level.tileChanges) {
@@ -7523,6 +7922,27 @@ int main(int argc, char** argv) {
                     const sk::Zone::EntPlacement& e = placement.first;
                     const sk::SavedEntity* saved = placement.second;
                     const sk::EntityTypeDescriptor* desc = entityTypes.Lookup(e.typeId);
+#ifdef SK_VITA_RENDER_REPORT
+                    const unsigned category =
+                        desc ? (std::min)(static_cast<unsigned>(desc->category), 32u) : 32u;
+                    struct PlacementTimer {
+                        LoadTimer timer;
+                        decltype(saveLoadStages)& stages;
+                        const sk::Zone::EntPlacement& entity;
+                        ~PlacementTimer() {
+                            if (!timer.counter) return;
+                            const auto elapsed = std::chrono::steady_clock::now() - timer.start;
+                            if (elapsed > stages.slowest) {
+                                stages.slowest = elapsed;
+                                stages.slowestType = entity.typeId;
+                                stages.slowestName = entity.name;
+                            }
+                        }
+                    } placementTimer{LoadTimer(quickSaveLoad ? &saveLoadStages.categories[category]
+                                                             : nullptr),
+                                     saveLoadStages, e};
+                    if (quickSaveLoad && saved) ++saveLoadStages.restored[category];
+#endif
                     if (!desc) continue;
                     const std::string placementScriptPath = placementScript(e, desc);
                     // M38: every placement is a possible trigger target --
@@ -7550,12 +7970,15 @@ int main(int argc, char** argv) {
                             scriptlessDoor ? "(no script) " + e.name : placementScriptPath;
                         skExecutableContext loadCtxt(&interpreter);
                         try {
-                            auto door = scriptlessDoor
+                            auto door = [&]() {
+                                SK_LOAD_TIMER(scriptObject);
+                                return scriptlessDoor
                                             ? std::make_unique<sk_bindings::DoorExecutable>(
                                                   &interpreter, stack.player())
                                             : std::make_unique<sk_bindings::DoorExecutable>(
                                                   skString(fullPath.c_str()), loadCtxt,
                                                   stack.player());
+                            }();
                             // M62: the engine sets a placement's position
                             // (vtable +0x18) *before* calling its Init()
                             // (vtable +0x10) -- see ZONE_FORMAT.md's step
@@ -7589,6 +8012,7 @@ int main(int argc, char** argv) {
                             // was saved with. SetPassable stamps or lifts
                             // the footprint at the restored heading.
                             if (saved) {
+                                SK_LOAD_TIMER(serialRestore);
                                 if (skTreeNodeObject* node = door->entityScriptNode()) {
                                     sk_bindings::RestoreScriptVars(*node, saved->entity.scriptVars);
                                 }
@@ -7601,7 +8025,10 @@ int main(int argc, char** argv) {
                             // No script, no Init to run.
                             if (!scriptlessDoor) {
                                 skExecutableContext callCtxt(&interpreter);
-                                sk_bindings::RunEntityInit(*door, scriptRoot, callCtxt);
+                                {
+                                    SK_LOAD_TIMER(init);
+                                    sk_bindings::RunEntityInit(*door, scriptRoot, callCtxt);
+                                }
                             }
                             DoorInstance inst;
                             inst.placementYaw = PlacementYawRadians(e.yawRaw);
@@ -7643,8 +8070,11 @@ int main(int argc, char** argv) {
                         const std::string& fullPath = placementScriptPath;
                         skExecutableContext loadCtxt(&interpreter);
                         try {
-                            auto item = std::make_unique<sk_bindings::ItemExecutable>(
-                                skString(fullPath.c_str()), loadCtxt, stack);
+                            auto item = [&]() {
+                                SK_LOAD_TIMER(scriptObject);
+                                return std::make_unique<sk_bindings::ItemExecutable>(
+                                    skString(fullPath.c_str()), loadCtxt, stack);
+                            }();
                             // M74: this placement's own entities.txt
                             // category is what gives the object its item
                             // type and its preferred hand -- and, like the
@@ -7671,6 +8101,7 @@ int main(int argc, char** argv) {
                             // re-runs Init over its restored variables.
                             bool initGuarded = false;
                             if (saved) {
+                                SK_LOAD_TIMER(serialRestore);
                                 if (skTreeNodeObject* node = item->entityScriptNode()) {
                                     sk_bindings::RestoreScriptVars(*node, saved->entity.scriptVars);
                                 }
@@ -7686,6 +8117,7 @@ int main(int argc, char** argv) {
                                               saved->spellbook.initDone != 0;
                             }
                             if (initGuarded) {
+                                SK_LOAD_TIMER(serialRestore);
                                 if (saved->entity.nameStringId != 0) {
                                     callRestoreNative(*item, "SetUseText",
                                                       skRValue(static_cast<int>(
@@ -7707,7 +8139,10 @@ int main(int argc, char** argv) {
                                 }
                             } else {
                                 skExecutableContext callCtxt(&interpreter);
-                                sk_bindings::RunEntityInit(*item, scriptRoot, callCtxt);
+                                {
+                                    SK_LOAD_TIMER(init);
+                                    sk_bindings::RunEntityInit(*item, scriptRoot, callCtxt);
+                                }
                             }
                             PickupInstance inst;
                             inst.placementYaw = PlacementYawRadians(e.yawRaw);
@@ -7759,8 +8194,12 @@ int main(int argc, char** argv) {
                         const std::string& fullPath = placementScriptPath;
                         skExecutableContext loadCtxt(&interpreter);
                         try {
-                            auto monster = std::make_unique<sk_bindings::MonsterExecutable>(
-                                skString(fullPath.c_str()), loadCtxt, &strings, stack.player(), stack);
+                            auto monster = [&]() {
+                                SK_LOAD_TIMER(scriptObject);
+                                return std::make_unique<sk_bindings::MonsterExecutable>(
+                                    skString(fullPath.c_str()), loadCtxt, &strings,
+                                    stack.player(), stack);
+                            }();
                             // M62: the engine sets a placement's position
                             // (vtable +0x18) *before* calling its Init()
                             // (vtable +0x10) -- see ZONE_FORMAT.md's step
@@ -7778,6 +8217,7 @@ int main(int argc, char** argv) {
                             // `+0x1e4` flag that stops it dying again and
                             // whatever is left of its five-second decay.
                             if (saved) {
+                                SK_LOAD_TIMER(serialRestore);
                                 if (skTreeNodeObject* node = monster->entityScriptNode()) {
                                     sk_bindings::RestoreScriptVars(*node, saved->entity.scriptVars);
                                 }
@@ -7798,7 +8238,10 @@ int main(int argc, char** argv) {
                                 }
                             }
                             skExecutableContext callCtxt(&interpreter);
-                            sk_bindings::RunEntityInit(*monster, scriptRoot, callCtxt);
+                            {
+                                SK_LOAD_TIMER(init);
+                                sk_bindings::RunEntityInit(*monster, scriptRoot, callCtxt);
+                            }
                             // M71: step 5 of GameEngine_InitLevel's own
                             // order -- the record's `+0x5e` scale is
                             // written *after* Init(), so the placement wins
@@ -7856,12 +8299,18 @@ int main(int argc, char** argv) {
                         skExecutableContext loadCtxt(&interpreter);
                         try {
                             TrapEntityInstance trap;
-                            trap.script = std::make_unique<sk_bindings::TrapEntityExecutable>(
-                                skString(placementScriptPath.c_str()), loadCtxt);
+                            {
+                                SK_LOAD_TIMER(scriptObject);
+                                trap.script = std::make_unique<sk_bindings::TrapEntityExecutable>(
+                                    skString(placementScriptPath.c_str()), loadCtxt);
+                            }
                             skRValueArray initArgs;
                             skRValue initRet;
                             skExecutableContext callCtxt(&interpreter);
-                            trap.script->method(skString("Init"), initArgs, initRet, callCtxt);
+                            {
+                                SK_LOAD_TIMER(init);
+                                trap.script->method(skString("Init"), initArgs, initRet, callCtxt);
+                            }
                             trap.script->state().z = static_cast<int16_t>(e.z);
                             trap.x = static_cast<float>(e.x);
                             trap.y = static_cast<float>(e.y);
@@ -7881,6 +8330,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+#undef SK_LOAD_TIMER
                 // M36: opt-in test aid -- SK_DEBUG_EQUIP equips the first
                 // real weapon in the starting inventory, so the weapon
                 // viewmodel/swing path can be exercised without walking
@@ -7947,6 +8397,14 @@ int main(int argc, char** argv) {
                             "pickup(s) loaded\n",
                             gameMonsters.size(), gameDoors.size(), gamePickups.size());
 
+#ifdef SK_VITA_RENDER_REPORT
+                if (quickSaveLoad) {
+#ifdef SK_VITA
+                    saveLoadStages.uniqueScriptProbePaths = placementScriptProbes.size();
+#endif
+                    saveLoadStages.entitiesReadyAt = std::chrono::steady_clock::now();
+                }
+#endif
                 // M23: the real zone-root script's own Init() -- run last,
                 // now that every real named door/monster/merchant this
                 // zone places is loaded and registered into the Level
@@ -8014,7 +8472,13 @@ int main(int argc, char** argv) {
                     std::printf("shadowkey-port: RUNTIME ERROR in zone script Init(): %s\n",
                                 ex.toString().ptr());
                 }
+#ifdef SK_VITA_RENDER_REPORT
+                if (quickSaveLoad) saveLoadStages.zoneReadyAt = std::chrono::steady_clock::now();
+#endif
             } else {
+#ifdef SK_VITA
+                saveLoadStartedAt = {};
+#endif
                 std::printf("shadowkey-port: failed to load zone '%s', staying in menu\n",
                             stack.requestedZone().c_str());
             }
@@ -11724,10 +12188,6 @@ int main(int argc, char** argv) {
             // the original Resolution is the Backbuffer itself.
             zoneRenderer.fogPercent = pcSettings.settings().fogPercent();  // M123
 #ifdef SK_VITA
-            // The software 3D raster on its own -- the stage a GPU renderer
-            // (VitaGL) would take over, timed separately from the rest of
-            // the tick so the on-screen counter can tell "the engine is
-            // slow" from "drawing the world is slow".
             const auto rendT0 = std::chrono::steady_clock::now();
 #endif
             if (skipWorldRender) {
@@ -11739,32 +12199,11 @@ int main(int argc, char** argv) {
                 endScene();
             }
 #ifdef SK_VITA
-            frameStats.rendMs += std::chrono::duration<double, std::milli>(
-                                     std::chrono::steady_clock::now() - rendT0)
-                                     .count();
-            // M131: only when the renderer ran -- `skipWorldRender` leaves
-            // lastTimings() holding the previous frame's numbers.
-            if (!skipWorldRender) {
-                const auto t = zoneRenderer.lastTimings();
-                frameStats.recordMs += t.recordMs;
-                frameStats.rasterMs += t.rasterMs;
-                frameStats.serialMs += t.serialMs;
-                frameStats.commandCount = t.commandCount;
-                frameStats.faceCount = t.faceCount;
-                frameStats.entityCount = t.entityCount;
-            }
+            if (!skipWorldRender) countRender(rendT0, gameCamera.yaw);
 #endif
             // M79: the viewmodel under the HUD here too -- see the main
             // in-game draw above for FUN_10029cb0's own order.
-#ifdef SK_VITA
-            const auto hudT0 = std::chrono::steady_clock::now();
-#endif
-            drawHudLayer(gameCamera, /*overlays=*/false);
-#ifdef SK_VITA
-            frameStats.hudMs += std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - hudT0)
-                                    .count();
-#endif
+            drawHudLayer(sceneLayer(), backbuffer, gameCamera, /*overlays=*/false);
             presentScene();
             return;
         }
@@ -12065,22 +12504,29 @@ int main(int argc, char** argv) {
             window.SetMouseLook(wantMouse);
         }
         applyAspectToWindow();  // M120: only acts when Aspect Ratio or fullscreen changed
+#ifndef SK_VITA_GXM
         syncGpuRenderer();      // M129: only acts when the Renderer row changed
+#endif
         const int fps = pcSettings.settings().frameRate();
         const bool originalRate = fps == sk::kFrameRateOriginal;
         sk::Window::SetFineTimer(!originalRate);
 
         if (clock.PollTick()) {
             lastTickAt = FrameClock::now();
+#ifdef SK_VITA_GXM_PROBE_CULL
+            const bool wasGameplay = tickWasGameplay;
+#endif
             tickWasGameplay = false;
-#ifdef SK_VITA
-            const auto tickT0 = std::chrono::steady_clock::now();
+#ifdef SK_VITA_GXM_PROBE_CULL
+            sk::BeginMeasuredTick(lastTickAt);
+#endif
             runTick();
-            frameStats.tickMs = std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - tickT0)
-                                    .count();
-#else
-            runTick();
+#ifdef SK_VITA_GXM_PROBE_CULL
+            sk::EndMeasuredTick(FrameClock::now());
+            if (wasGameplay && !tickWasGameplay) {
+                sk::ResetMeasuredFrame();
+                sk::RequestRenderReportFlush();
+            }
 #endif
             // Anything but gameplay breaks the chain: a menu, a load, a
             // vignette. The next gameplay tick starts it again from itself.
@@ -12095,15 +12541,7 @@ int main(int argc, char** argv) {
         if (!frameDue(now, fps)) return;
         const float alpha = std::chrono::duration<float>(now - lastTickAt).count() /
                             std::chrono::duration<float>(sk::GameClock::kTickInterval).count();
-#ifdef SK_VITA
-        const auto buildT0 = std::chrono::steady_clock::now();
-#endif
         gameplayFrames.Build(alpha, interpCamera, interpEntities, interpBillboards);
-#ifdef SK_VITA
-        frameStats.buildMs += std::chrono::duration<double, std::milli>(
-                                  std::chrono::steady_clock::now() - buildT0)
-                                  .count();
-#endif
         // M125: the mouse's share of the view is not interpolated. A frame
         // between ticks is drawn up to a tick behind the latest one, which
         // is invisible for walking and turning keys but makes a mouse feel
@@ -12126,10 +12564,33 @@ int main(int argc, char** argv) {
                 interpCamera.pitch = std::clamp(pitch, -sk::kMaxCameraPitch, sk::kMaxCameraPitch);
             }
         }
+#ifdef SK_VITA_GXM_PROBE_CULL
+        sk::MeasureFrameStage(sk::FrameStage::Interpolate, FrameClock::now() - now);
+#endif
         drawGameplayFrame(interpCamera, interpEntities, interpBillboards);
         if (fps == sk::kFrameRateVSync) window.WaitForCompositor();
     });
     sk::Window::SetFineTimer(false);
 
+#ifdef SK_VITA
+#ifdef SK_VITA_RENDER_REPORT
+#ifdef SK_VITA_GXM_PROBE_CULL
+    sk::ResetMeasuredFrame();
+#endif
+    writeRenderSummary("Session ended");
+#ifdef SK_VITA_GXM_PROBE_CULL
+    sk::ShutdownRenderReport();
+#endif
+#endif
+    std::printf("Session ended: %u software world renders\n", softwareRender.samples);
+    if (softwareRender.samples) {
+        std::printf("Mean world render (including scene composition): %.2f ms\n",
+                    softwareRender.totalMs / softwareRender.samples);
+        if (zoneRenderer.splitRender) {
+            std::printf("Mean record %.2f ms, raster %.2f ms\n",
+                        recordTotalMs / softwareRender.samples, rasterTotalMs / softwareRender.samples);
+        }
+    }
+#endif
     return 0;
 }

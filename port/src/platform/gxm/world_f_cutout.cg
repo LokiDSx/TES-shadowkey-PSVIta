@@ -1,0 +1,40 @@
+// Model skins store the RGB444 chroma key in alpha at upload time.
+float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCOORD2,
+            uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1,
+            uniform sampler2D fog : TEXUNIT2) : COLOR {
+    float2 uv = uvw.xy / uvw.z;
+    float2 coord = (frac(trunc(uv) / mat.yz) * mat.yz + 0.5) / mat.yz;
+#ifdef SK_VITA_GXM_HALF
+    // Point-sampled RGB444 channels recover integer nibbles in [0, 15].
+    half4 color = (half4)tex2D(art, coord);
+    clip(color.a - 0.5h);
+    half3 rgb = floor(color.rgb * 15.0h + 0.5h);
+#else
+    float4 color = tex2D(art, coord);
+    clip(color.a - 0.5);
+    float3 rgb = floor(color.rgb * 15.0 + 0.5);
+#endif
+#ifdef SK_VITA_GXM_HALF
+    if (shade.w >= 0.0) {
+        half paletteX = (rgb.r + 0.5h) / 256.0h;
+#ifdef SK_VITA_GXM_COMBINED_LUT
+        return tex2D(palette, float2(paletteX, (63.5 + shade.w * 64.0) / 1024.0));
+#else
+        return tex2D(palette, float2(paletteX, (80.5 + shade.w) / 128.0));
+#endif
+    }
+    // Classify fog at full precision, then assemble the two exact 8-bit indices.
+    half level = (half)clamp(floor(shade.y / 4096.0), 0.0, 15.0);
+    half2 index = half2(rgb.g, level) * 16.0h + half2(rgb.b, rgb.r);
+    return tex2D(fog, float2((index + 0.5h) / 256.0h));
+#else
+    if (shade.w >= 0.0)
+#ifdef SK_VITA_GXM_COMBINED_LUT
+        return tex2D(palette, float2((rgb.r+0.5)/256.0,(63.5+shade.w*64.0)/1024.0));
+#else
+        return tex2D(palette, float2((rgb.r+0.5)/256.0,(80.5+shade.w)/128.0));
+#endif
+    float level = clamp(floor(shade.y / 4096.0),0.0,15.0);
+    return tex2D(fog, float2((rgb.g*16.0+rgb.b+0.5)/256.0,(level*16.0+rgb.r+0.5)/256.0));
+#endif
+}

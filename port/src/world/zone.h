@@ -154,6 +154,7 @@ class Zone {
 public:
     // scriptRoot/zoneName e.g. ".../system/apps/6r51", "azra".
     bool Load(const std::string& scriptRoot, const std::string& zoneName);
+    const std::string& name() const { return name_; }
 
     int width() const { return width_; }
     int height() const { return height_; }
@@ -510,6 +511,8 @@ public:
     // different for every zone ever loaded, so a cache keyed on it can tell
     // a new zone from the old one even when it lands at the same address.
     int textureSlotCount() const;
+    // Borrow a complete 128x128 texture while the zone is loaded.
+    const uint8_t* textureSlotData(int slot) const;
     unsigned long long resourceSerial() const { return resourceSerial_; }
 
     // Resolves a palettized texel to a real 16bpp-ish color.
@@ -957,6 +960,7 @@ private:
     std::vector<EntPlacement> entities_;
     std::vector<Region> regions_;        // M44: parsed <zone>.zon, see regions()
     std::vector<TileChange> tileChanges_;  // M44: see tileChanges()
+    std::string name_;
     Model skyMesh_;          // parsed <zone>.zsk, see SkyMesh() above
     bool skyMeshValid_ = false;
     unsigned long long resourceSerial_ = 0;  // M129: see resourceSerial()

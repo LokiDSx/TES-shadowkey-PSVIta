@@ -88,6 +88,7 @@ struct AnimationClip {
 constexpr float kRateToFps = 1.5f;
 
 struct Model {
+    int archiveIndex = -1;  // models.idx resource ID, independent of zone type ID
     // All frames back to back: `frameCount * vertsPerFrame` entries, so
     // frame N's vertices start at `N * vertsPerFrame`. Use VertexAt().
     std::vector<ModelVertex> vertices;

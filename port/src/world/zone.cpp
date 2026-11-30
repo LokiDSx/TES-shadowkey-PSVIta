@@ -60,6 +60,7 @@ int32_t ReadI32(const uint8_t* p) { return static_cast<int32_t>(ReadU32(p)); }
 }  // namespace
 
 bool Zone::Load(const std::string& scriptRoot, const std::string& zoneName) {
+    name_.clear();
     std::string base = scriptRoot + "/" + zoneName;
 
     // --- .zmp: header (field80 x zmpTotal grid dims) + per-cell records ---
@@ -298,6 +299,7 @@ bool Zone::Load(const std::string& scriptRoot, const std::string& zoneName) {
         "%zu placed entities, %zu named regions\n",
         zoneName.c_str(), width_, height_, zcpCount, surCount, playerStartX >> 8, playerStartY >> 8,
         entities_.size(), regions_.size());
+    name_ = zoneName;
     return true;
 }
 
@@ -526,6 +528,11 @@ void Zone::ApplyCornerNudge(float* worldX, float* worldY) const {
 
 int Zone::textureSlotCount() const {
     return ztxData_.size() > 1 ? static_cast<int>((ztxData_.size() - 1) / kZtxSlotSize) : 0;
+}
+
+const uint8_t* Zone::textureSlotData(int slot) const {
+    if (slot < 0 || slot >= textureSlotCount()) return nullptr;
+    return ztxData_.data() + 1 + static_cast<size_t>(slot) * kZtxSlotSize;
 }
 
 uint8_t Zone::TexelAt(int surfaceTextureIndex, int x, int y) const {

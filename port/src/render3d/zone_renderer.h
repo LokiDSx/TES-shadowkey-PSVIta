@@ -193,6 +193,8 @@
 // no world position, the mesh does not sit *anywhere* in the zone. It sits
 // on the camera.
 
+#include <array>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -541,6 +543,9 @@ public:
     // an empty `splitrender` file in the Vita data root (main.cpp).
     bool splitRender = false;
 
+    // Experimental Vita distance profile for Azra.
+    bool cullDistantAzraModels = false;
+
     // M126: where the last Render() spent its time, in milliseconds. `record`
     // is everything up to the rasterizer: the visibility raycast, the face
     // build, and transforming, clipping and projecting every triangle.
@@ -613,13 +618,28 @@ public:
                 const std::vector<PlacedEntity>& entities = {}, ModelArchive* models = nullptr,
                 const std::vector<SpriteBillboard>& billboards = {}) const;
 
+    // One GPU render and its matching probe pass share this preparation.
+    // The zone, camera, entities, archive and lighting must match.
+    class FramePreparation {
+    public:
+        FramePreparation();
+        ~FramePreparation();
+
+    private:
+        friend class ZoneRenderer;
+        struct Data;
+        std::unique_ptr<Data> data_;
+    };
+
     // M129: the same frame as a triangle list for a graphics card to draw
     // (render3d/gpu_frame.h), projected for a `width` x `height` target of
     // any size -- not only whole multiples of 176x208. Leaves the object-ID
     // buffer alone: that still describes the last frame Render() drew.
     void RenderGpu(GpuFrame& frame, int width, int height, const Zone& zone, const Camera& camera,
                    const std::vector<PlacedEntity>& entities = {}, ModelArchive* models = nullptr,
-                   const std::vector<SpriteBillboard>& billboards = {}) const;
+                   const std::vector<SpriteBillboard>& billboards = {},
+                   FramePreparation* preparation = nullptr,
+                   bool cacheModelProjection = false) const;
 
     // M85: `engine+0x5b8` -- the second 176x208 buffer the stencil-family
     // rasterizers stamp an actor id into for every pixel they draw, which
@@ -634,7 +654,17 @@ public:
     // was drawn at. At a higher Resolution the buffer is a whole multiple
     // of 176x208 and the probe reads the centre of the block that native
     // pixel became; at the native size that is the pixel itself.
+    void RenderObjectProbes(int width, const Zone& zone, const Camera& camera,
+                            const std::vector<PlacedEntity>& entities, ModelArchive* models,
+                            double* traversalMs = nullptr, bool cullProbeModels = true,
+                            const FramePreparation* preparation = nullptr) const;
+
     uint8_t ObjectIdAt(int x, int y) const {
+        if (m_ObjectProbesValid) {
+            if (x != kProbeX || y < kProbeFirstY || y > kProbeLastY ||
+                (y - kProbeFirstY) % kProbeYStep != 0) return 0;
+            return m_ProbeObjectIds[(y - kProbeFirstY) / kProbeYStep];
+        }
         if (x < 0 || y < 0 || x >= Backbuffer::kWidth || y >= Backbuffer::kHeight) return 0;
         // M120: and at a wider Aspect Ratio the device's 176 columns are
         // the middle of the target, so the probe is offset into them.
@@ -648,10 +678,24 @@ public:
     }
 
 private:
+    static constexpr int kProbeX = 88;
+    static constexpr int kProbeFirstY = 104;
+    static constexpr int kProbeYStep = 20;
+    static constexpr int kProbeCount = 5;
+    static constexpr int kProbeLastY = kProbeFirstY + (kProbeCount - 1) * kProbeYStep;
+
     void RenderInternal(Backbuffer* backbuffer, GpuFrame* gpuFrame, int targetWidth,
                         int targetHeight, const Zone& zone, const Camera& camera,
                         const std::vector<PlacedEntity>& entities, ModelArchive* models,
-                        const std::vector<SpriteBillboard>& billboards) const;
+                        const std::vector<SpriteBillboard>& billboards,
+                        bool objectProbes = false, double* probeTraversalMs = nullptr,
+                        bool cullProbeModels = false,
+                        FramePreparation::Data* record = nullptr,
+                        const FramePreparation::Data* reuse = nullptr,
+                        bool cacheGpuModelProjection = false) const;
+
+    mutable bool m_ObjectProbesValid = false;
+    mutable uint8_t m_ProbeObjectIds[kProbeCount] = {};
 
     mutable std::vector<uint8_t> m_ObjectIds =
         std::vector<uint8_t>(static_cast<size_t>(Backbuffer::kWidth) * Backbuffer::kHeight, 0);
@@ -661,6 +705,9 @@ private:
     // 5MB a frame at 6x is worth not churning at 144 frames a second.
     mutable std::vector<float> m_DepthBuffer;
     mutable Timings m_Timings;  // M126
+    // Count hints only. Sinks and their asset references still die per frame.
+    mutable size_t m_ReserveFaceChunks = 0;
+    mutable std::vector<std::array<size_t, 4>> m_RecordingCounts;
 };
 
 }  // namespace sk

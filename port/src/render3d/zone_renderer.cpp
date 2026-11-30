@@ -7,6 +7,7 @@
 #include <chrono>
 #include <memory>
 #include <cmath>
+#include <optional>
 #include <vector>
 
 #include "render3d/band_pool.h"
@@ -688,6 +689,52 @@ void ClipRowToTriangle(const ProjectedVertex& a, const ProjectedVertex& b,
     if (last < hi) hi = static_cast<int>(std::max(last, static_cast<double>(lo) - 1.0));
 }
 
+// Prepared once for the rows of a triangle. Keep the original numerator
+// evaluation and division, so subpixel span boundaries stay exact.
+class PreparedSpanClip {
+public:
+    PreparedSpanClip(bool enabled, const ProjectedVertex& a, const ProjectedVertex& b,
+                     const ProjectedVertex& c, float area, int boxW, int boxH)
+        : enabled_(enabled && g_SpanNarrowing) {
+        if (!enabled_) return;
+        sign_ = area > 0 ? 1.0 : -1.0;
+        const double err = 4e-6 * (static_cast<double>(boxW) + 2.0) * (static_cast<double>(boxH) + 2.0);
+        AddEdge(b, c, err);
+        AddEdge(c, a, err);
+        AddEdge(a, b, err);
+    }
+    void Clip(int py, int& lo, int& hi) const {
+        if (!enabled_) return;
+        const double sy = static_cast<double>(py) + 0.5;
+        double xmin = static_cast<double>(lo), xmax = static_cast<double>(hi) + 1.0;
+        for (unsigned i = 0; i < count_; ++i) {
+            const Edge& edge = edges_[i];
+            const double k = (edge.px * (edge.qy - sy) - (edge.py - sy) * edge.qx) * sign_;
+            const double root = -k / edge.slope;
+            if (edge.slope > 0) xmin = std::max(xmin, root - edge.slack);
+            else xmax = std::min(xmax, root + edge.slack);
+        }
+        const double first = xmin - 0.5;
+        const double last = xmax - 0.5;
+        if (first >= static_cast<double>(lo) + 1.0)
+            lo = static_cast<int>(std::min(std::floor(first), static_cast<double>(hi) + 1.0));
+        if (last <= static_cast<double>(hi) - 1.0)
+            hi = static_cast<int>(std::max(std::ceil(last), static_cast<double>(lo) - 1.0));
+    }
+
+private:
+    struct Edge { double px, py, qx, qy, slope, slack; };
+    void AddEdge(const ProjectedVertex& p, const ProjectedVertex& q, double err) {
+        const double slope = (static_cast<double>(p.sy) - q.sy) * sign_;
+        if (std::fabs(slope) < 0.25) return;
+        edges_[count_++] = {p.sx, p.sy, q.sx, q.sy, slope, 1.0 + err / std::fabs(slope)};
+    }
+    Edge edges_[3];
+    double sign_ = 1.0;
+    unsigned count_ = 0;
+    bool enabled_;
+};
+
 }  // namespace
 
 void SetRasterSpanNarrowingForTest(bool enabled) { g_SpanNarrowing = enabled; }
@@ -709,26 +756,83 @@ int SurfaceDetailMask(float depthA, float depthB, float depthC) {
     return 0x78;
 }
 
+// Restrict the original rasterizer to the exact native pixel centres used
+// by melee and auto-aim. Keep the full-frame box for coverage arithmetic.
+struct ObjectProbeLayout {
+    static constexpr int firstY = 104;
+    static constexpr int stepY = 20;
+    static constexpr int count = 5;
+    static constexpr int lastY = firstY + (count - 1) * stepY;
+
+    static int FirstRow(int minY) {
+        return firstY + (std::max(0, minY - firstY) + stepY - 1) / stepY * stepY;
+    }
+
+    static int Index(int y) { return (y - firstY) / stepY; }
+};
+
+// Camera-space half planes bounding the five probe pixels. Expand by a
+// pixel on either side so exclusion also respects the rasterizer's
+// floor/ceil triangle bounds.
+struct ObjectProbeFrustum {
+    struct Plane {
+        float slope;
+        float length;
+
+        explicit Plane(float value) : slope(value), length(std::sqrt(1.0f + value * value)) {}
+        bool Excludes(float axis, float forward, float radius) const {
+            return axis - slope * forward > radius * length;
+        }
+    };
+
+    ObjectProbeFrustum(int width, int height, float focalX, float focalY)
+        : left((width * 0.5f - (width / 2 - 1)) / focalX),
+          right((width / 2 + 1 - width * 0.5f) / focalX),
+          top((height * 0.5f - (ObjectProbeLayout::firstY - 1)) / focalY),
+          bottom((ObjectProbeLayout::lastY + 1 - height * 0.5f) / focalY) {}
+
+    bool Excludes(float x, float y, float forward, float radius) const {
+        return forward + radius < kNearPlane ||
+               left.Excludes(-x, forward, radius) || right.Excludes(x, forward, radius) ||
+               top.Excludes(y, forward, radius) || bottom.Excludes(-y, forward, radius);
+    }
+
+    Plane left, right, top, bottom;
+};
+
 // M123: `kFast` is the above-native variant -- see RasterizeTriangle below.
-template <bool kFast>
-void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer, const RowSpan& rows,
+template <bool kFast, bool kProbes = false>
+void RasterizeTriangleT(Backbuffer* backbuffer, int width, float* depthBuffer, const RowSpan& rows,
                         const ProjectedVertex& a, const ProjectedVertex& b,
                         const ProjectedVertex& c, const Zone& zone, int textureIndex,
-                        uint8_t hueGroup) {
+                        uint8_t hueGroup, bool preparedRaster = false) {
     float area = (b.sx - a.sx) * (c.sy - a.sy) - (b.sy - a.sy) * (c.sx - a.sx);
     if (std::fabs(area) < 1e-6f) return;
     const float invArea = 1.0f / area;  // M123, kFast only
     const int detailMask = SurfaceDetailMask(a.depthWorld, b.depthWorld, c.depthWorld);
+    const uint8_t* texture = zone.textureSlotData(textureIndex);
 
     int minX = std::max(0, FloorToInt(std::min({a.sx, b.sx, c.sx})));
-    int maxX = std::min(backbuffer.width() - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
+    int maxX = std::min(width - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
     int minY = std::max(rows.begin, FloorToInt(std::min({a.sy, b.sy, c.sy})));
     int maxY = std::min(rows.end - 1, CeilToInt(std::max({a.sy, b.sy, c.sy})));
     if (minX > maxX || minY > maxY) return;
+    const int centreX = width / 2;
+    if constexpr (kProbes) {
+        if (centreX < minX || centreX > maxX) return;
+    }
 
-    for (int py = minY; py <= maxY; ++py) {
+    const PreparedSpanClip span(preparedRaster, a, b, c, area, maxX - minX + 1, maxY - minY + 1);
+    const int firstY = kProbes ? ObjectProbeLayout::FirstRow(minY) : minY;
+    const int lastY = kProbes ? std::min(maxY, ObjectProbeLayout::lastY) : maxY;
+    for (int py = firstY; py <= lastY; py += kProbes ? ObjectProbeLayout::stepY : 1) {
         int rowLo = minX, rowHi = maxX;  // M123: see ClipRowToTriangle
-        ClipRowToTriangle(a, b, c, area, py, maxX - minX + 1, maxY - minY + 1, rowLo, rowHi);
+        if (preparedRaster) span.Clip(py, rowLo, rowHi);
+        else ClipRowToTriangle(a, b, c, area, py, maxX - minX + 1, maxY - minY + 1, rowLo, rowHi);
+        if constexpr (kProbes) {
+            rowLo = std::max(rowLo, centreX);
+            rowHi = std::min(rowHi, centreX);
+        }
         // M123: above native, the edge functions along a row are a start and
         // a slope (`w(x) = w(minX) + (x - minX) * dw`) instead of the full
         // form. Anchored at the box's own left edge, not the narrowed span's,
@@ -768,7 +872,7 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
 
             float invW = l0 * a.invW + l1 * b.invW + l2 * c.invW;
             if (invW <= 0.0f) continue;
-            int depthIndex = py * backbuffer.width() + px;
+            const int depthIndex = kProbes ? ObjectProbeLayout::Index(py) : py * width + px;
             if (invW <= depthBuffer[static_cast<size_t>(depthIndex)]) continue;  // farther, skip
 
             float u, v;
@@ -790,7 +894,9 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
             int tx = FloorToInt(u) & detailMask;
             int ty = FloorToInt(v) & detailMask;
 
-            uint8_t texel = zone.TexelAt(textureIndex, tx, ty);
+            // The detail mask confines both coordinates to [0, 127].
+            // Preserve checked sampling for incomplete slots in truncated assets.
+            uint8_t texel = texture ? texture[ty * 128 + tx] : zone.TexelAt(textureIndex, tx, ty);
             // Per-pixel light, affinely interpolated across the triangle
             // exactly like the original's per-scanline interpolation of
             // the same value -- this is what selects the `.zlu` brightness
@@ -803,6 +909,10 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
             uint16_t raw444 = zone.PaletteColor(hueGroup, lightLevel, texel);
             if (raw444 == 0x0f0f) continue;  // chroma-key cutout (docs/GRAPHICS_FORMAT.md)
 
+            if constexpr (kProbes) {
+                depthBuffer[static_cast<size_t>(depthIndex)] = invW;
+                continue;
+            }
             // M89: the fog remap, last, on the finished colour word --
             // exactly where CompositeSceneBufferToScreen applies it. The
             // chroma-key test stays *above* it because the engine's
@@ -811,7 +921,7 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
             raw444 = zone.FogColor(FogLevelOf(fogF), raw444);
 
             depthBuffer[static_cast<size_t>(depthIndex)] = invW;
-            backbuffer.SetPixel(px, py, ExpandRGB444Full(raw444));
+            backbuffer->SetPixel(px, py, ExpandRGB444Full(raw444));
         }
     }
 }
@@ -835,14 +945,14 @@ void RasterizeTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
 // drawn afterwards passes its own test over the sky), and don't scale by
 // the M35 light/fog factor. Skipping the cutout is faithful rather than
 // load-bearing -- no shipped `.zsk` skin contains a single 0x0f0f texel.
-template <bool kFast>
-void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBuffer,
+template <bool kFast, bool kProbes = false>
+void RasterizeModelTriangleT(Backbuffer* backbuffer, int width, float* depthBuffer,
                             const RowSpan& rows,
                              const ProjectedVertex& a, const ProjectedVertex& b,
                              const ProjectedVertex& c, const Model& model, int skinIndex,
                              bool asSkybox, uint8_t* objectIds,
                              uint8_t objectId, int flashLevel,
-                             const Zone* zone) {
+                             const Zone* zone, bool preparedRaster = false) {
     // M66: a model with no skin pixels has nothing to sample. Every texel
     // would come back as the chroma key anyway (Model::TexelAt returns
     // 0x0f0f for any out-of-range coordinate), so this changes nothing
@@ -865,14 +975,26 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
     const float invArea = 1.0f / area;  // M123, kFast only
 
     int minX = std::max(0, FloorToInt(std::min({a.sx, b.sx, c.sx})));
-    int maxX = std::min(backbuffer.width() - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
+    int maxX = std::min(width - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
     int minY = std::max(rows.begin, FloorToInt(std::min({a.sy, b.sy, c.sy})));
     int maxY = std::min(rows.end - 1, CeilToInt(std::max({a.sy, b.sy, c.sy})));
     if (minX > maxX || minY > maxY) return;
+    const int centreX = width / 2;
+    if constexpr (kProbes) {
+        if (centreX < minX || centreX > maxX) return;
+    }
 
-    for (int py = minY; py <= maxY; ++py) {
+    const PreparedSpanClip span(preparedRaster, a, b, c, area, maxX - minX + 1, maxY - minY + 1);
+    const int firstY = kProbes ? ObjectProbeLayout::FirstRow(minY) : minY;
+    const int lastY = kProbes ? std::min(maxY, ObjectProbeLayout::lastY) : maxY;
+    for (int py = firstY; py <= lastY; py += kProbes ? ObjectProbeLayout::stepY : 1) {
         int rowLo = minX, rowHi = maxX;  // M123: see ClipRowToTriangle
-        ClipRowToTriangle(a, b, c, area, py, maxX - minX + 1, maxY - minY + 1, rowLo, rowHi);
+        if (preparedRaster) span.Clip(py, rowLo, rowHi);
+        else ClipRowToTriangle(a, b, c, area, py, maxX - minX + 1, maxY - minY + 1, rowLo, rowHi);
+        if constexpr (kProbes) {
+            rowLo = std::max(rowLo, centreX);
+            rowHi = std::min(rowHi, centreX);
+        }
         // M123: above native, the edge functions along a row are a start and
         // a slope (`w(x) = w(minX) + (x - minX) * dw`) instead of the full
         // form. Anchored at the box's own left edge, not the narrowed span's,
@@ -884,6 +1006,8 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
         const float w2Lo = (a.sx - rowSx) * (b.sy - rowSy) - (a.sy - rowSy) * (b.sx - rowSx);
         const float dw0 = b.sy - c.sy, dw1 = c.sy - a.sy, dw2 = a.sy - b.sy;
         for (int px = rowLo; px <= rowHi; ++px) {
+            const int depthIndex = kProbes ? ObjectProbeLayout::Index(py) : py * width + px;
+            if (preparedRaster && asSkybox && depthBuffer[depthIndex] != 0.0f) continue;
             float w0, w1, w2;
             if constexpr (kFast) {
                 const float dx = static_cast<float>(px - minX);
@@ -912,12 +1036,11 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
 
             float invW = l0 * a.invW + l1 * b.invW + l2 * c.invW;
             if (invW <= 0.0f) continue;
-            int depthIndex = py * backbuffer.width() + px;
             if (!asSkybox && invW <= depthBuffer[static_cast<size_t>(depthIndex)]) {
                 continue;  // farther, skip
             }
             // M123: the sky fills only what nothing opaque claimed.
-            if (asSkybox && depthBuffer[static_cast<size_t>(depthIndex)] != 0.0f) continue;
+            if (!preparedRaster && asSkybox && depthBuffer[static_cast<size_t>(depthIndex)] != 0.0f) continue;
 
             float u, v;
             if constexpr (kFast) {
@@ -941,7 +1064,7 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
 
             uint16_t raw444 = model.TexelAt(skinIndex, tx, ty);
             if (asSkybox) {
-                backbuffer.SetPixel(px, py, ExpandRGB444Full(raw444));
+                if constexpr (!kProbes) backbuffer->SetPixel(px, py, ExpandRGB444Full(raw444));
                 continue;
             }
             if (raw444 == 0x0f0f) continue;  // chroma-key cutout
@@ -985,6 +1108,7 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
             if (objectIds != nullptr && objectId != 0) {
                 objectIds[static_cast<size_t>(depthIndex)] = objectId;
             }
+            if constexpr (kProbes) continue;
             // M86: `Poly3D_RasterizeTextured_v8`'s replacement for the
             // texel -- a read out of the ramp row `flashLevel`, indexed by
             // the texel's own red nibble, with no light term (v8 is one of
@@ -993,12 +1117,12 @@ void RasterizeModelTriangleT(Backbuffer& backbuffer, std::vector<float>& depthBu
                 const HitFlashRamps& ramps = FlashRamps();
                 const int row = std::clamp(flashLevel, 0, 13);
                 const int step = (raw444 >> 8) & 0xF;
-                backbuffer.SetPixel(px, py, ExpandRGB444Full(ramps.entry[row][step]));
+                backbuffer->SetPixel(px, py, ExpandRGB444Full(ramps.entry[row][step]));
                 continue;
             }
             const float fogF = l0 * a.fog + l1 * b.fog + l2 * c.fog;
             if (zone != nullptr) raw444 = zone->FogColor(FogLevelOf(fogF), raw444);
-            backbuffer.SetPixel(px, py, ExpandRGB444Full(raw444));
+            backbuffer->SetPixel(px, py, ExpandRGB444Full(raw444));
         }
     }
 }
@@ -1032,13 +1156,13 @@ constexpr bool kNativeUsesFastRaster =
 void RasterizeTriangle(Backbuffer& backbuffer, std::vector<float>& depthBuffer, const RowSpan& rows,
                         const ProjectedVertex& a, const ProjectedVertex& b,
                         const ProjectedVertex& c, const Zone& zone, int textureIndex,
-                        uint8_t hueGroup) {
+                        uint8_t hueGroup, bool preparedRaster = false) {
     if (kNativeUsesFastRaster || backbuffer.width() > Backbuffer::kWidth) {
-        RasterizeTriangleT<true>(backbuffer, depthBuffer, rows, a, b, c, zone, textureIndex,
-                                 hueGroup);
+        RasterizeTriangleT<true>(&backbuffer, backbuffer.width(), depthBuffer.data(), rows, a, b, c, zone, textureIndex,
+                                 hueGroup, preparedRaster);
     } else {
-        RasterizeTriangleT<false>(backbuffer, depthBuffer, rows, a, b, c, zone, textureIndex,
-                                  hueGroup);
+        RasterizeTriangleT<false>(&backbuffer, backbuffer.width(), depthBuffer.data(), rows, a, b, c, zone, textureIndex,
+                                  hueGroup, preparedRaster);
     }
 }
 
@@ -1047,13 +1171,13 @@ void RasterizeModelTriangle(Backbuffer& backbuffer, std::vector<float>& depthBuf
                             const ProjectedVertex& b, const ProjectedVertex& c,
                             const Model& model, int skinIndex, bool asSkybox = false,
                             uint8_t* objectIds = nullptr, uint8_t objectId = 0,
-                            int flashLevel = -1, const Zone* zone = nullptr) {
+                            int flashLevel = -1, const Zone* zone = nullptr, bool preparedRaster = false) {
     if (kNativeUsesFastRaster || backbuffer.width() > Backbuffer::kWidth) {
-        RasterizeModelTriangleT<true>(backbuffer, depthBuffer, rows, a, b, c, model, skinIndex,
-                                      asSkybox, objectIds, objectId, flashLevel, zone);
+        RasterizeModelTriangleT<true>(&backbuffer, backbuffer.width(), depthBuffer.data(), rows, a, b, c, model, skinIndex,
+                                      asSkybox, objectIds, objectId, flashLevel, zone, preparedRaster);
     } else {
-        RasterizeModelTriangleT<false>(backbuffer, depthBuffer, rows, a, b, c, model, skinIndex,
-                                       asSkybox, objectIds, objectId, flashLevel, zone);
+        RasterizeModelTriangleT<false>(&backbuffer, backbuffer.width(), depthBuffer.data(), rows, a, b, c, model, skinIndex,
+                                       asSkybox, objectIds, objectId, flashLevel, zone, preparedRaster);
     }
 }
 
@@ -1128,18 +1252,64 @@ void FillBillboard(Backbuffer& backbuffer, std::vector<float>& depthBuffer, cons
 // each band replays the list over its own rows. Replaying calls exactly the
 // rasterizer the direct sink would have, with exactly the values it would
 // have passed, so a band's pixels are the one-pass frame's pixels.
+#ifdef SK_VITA_CPU_MODEL_CACHE
+// A tiny model triangle often fits between all pixel centers. Use the
+// exact same affine edge evaluation as the Vita model rasterizer.
+bool TinyModelTriangleMayCover(const ProjectedVertex& a, const ProjectedVertex& b,
+                               const ProjectedVertex& c, int width, int height) {
+    const int minX = std::max(0, FloorToInt(std::min({a.sx, b.sx, c.sx})));
+    const int maxX = std::min(width - 1, CeilToInt(std::max({a.sx, b.sx, c.sx})));
+    const int minY = std::max(0, FloorToInt(std::min({a.sy, b.sy, c.sy})));
+    const int maxY = std::min(height - 1, CeilToInt(std::max({a.sy, b.sy, c.sy})));
+    if (minX > maxX || minY > maxY) return false;
+    if ((maxX - minX + 1) * (maxY - minY + 1) > 4) return true;
+
+    const float sx = static_cast<float>(minX) + 0.5f;
+    const float dw0 = b.sy - c.sy, dw1 = c.sy - a.sy, dw2 = a.sy - b.sy;
+    for (int py = minY; py <= maxY; ++py) {
+        const float sy = static_cast<float>(py) + 0.5f;
+        const float w0Lo = (b.sx - sx) * (c.sy - sy) - (b.sy - sy) * (c.sx - sx);
+        const float w1Lo = (c.sx - sx) * (a.sy - sy) - (c.sy - sy) * (a.sx - sx);
+        const float w2Lo = (a.sx - sx) * (b.sy - sy) - (a.sy - sy) * (b.sx - sx);
+        for (int px = minX; px <= maxX; ++px) {
+            const float dx = static_cast<float>(px - minX);
+            const float w0 = w0Lo + dx * dw0, w1 = w1Lo + dx * dw1, w2 = w2Lo + dx * dw2;
+            if ((w0 >= 0 && w1 >= 0 && w2 >= 0) ||
+                (w0 <= 0 && w1 <= 0 && w2 <= 0)) return true;
+        }
+    }
+    return false;
+}
+
+#endif
+
+struct ModelProjection {
+    ViewVertex view;
+    ProjectedVertex screen;
+    bool ready = false;
+};
+
 class TriangleSink {
 public:
-    TriangleSink(Backbuffer& backbuffer, std::vector<float>& depthBuffer, bool recording)
+    TriangleSink(Backbuffer& backbuffer, std::vector<float>& depthBuffer, bool recording,
+                 bool cacheModelProjection, bool preparedRaster, bool resolveModelPositions)
         : backbuffer_(&backbuffer), depthBuffer_(&depthBuffer), recording_(recording),
-          width_(backbuffer.width()), height_(backbuffer.height()) {}
+          width_(backbuffer.width()), height_(backbuffer.height()),
+          cacheModelProjection_(cacheModelProjection), preparedRaster_(preparedRaster),
+          resolveModelPositions_(resolveModelPositions) {}
 
     // M129: a sink that fills a GpuFrame (render3d/gpu_frame.h) -- the same
     // projected triangles, for a graphics card to rasterize. There is no
     // backbuffer and no depth plane on this side at all.
-    TriangleSink(GpuFrame& gpu, int width, int height)
+    TriangleSink(GpuFrame& gpu, int width, int height, bool cacheModelProjection)
         : backbuffer_(nullptr), depthBuffer_(nullptr), recording_(true), gpu_(&gpu),
-          width_(width), height_(height) {}
+          width_(width), height_(height), cacheModelProjection_(cacheModelProjection) {}
+
+    TriangleSink(int width, int height, float* probeDepth, uint8_t* probeIds)
+        : backbuffer_(nullptr), depthBuffer_(nullptr), recording_(false),
+          probeDepth_(probeDepth), probeIds_(probeIds), width_(width), height_(height) {}
+
+    uint32_t gpuVertexCount() const { return static_cast<uint32_t>(gpu_->vertices.size()); }
 
     int width() const { return width_; }
     int height() const { return height_; }
@@ -1149,8 +1319,44 @@ public:
     // sink has any; a direct (one-pass) sink rasterizes as it goes.
     size_t commandCount() const { return commands_.size(); }
 
+    std::array<size_t, 4> RecordingCounts() const {
+        return {commands_.size(), surfaces_.size(), models_.size(), quads_.size()};
+    }
+    void ReserveRecording(const std::array<size_t, 4>& previous) {
+        auto reserve = [](auto& vector, size_t count) {
+            constexpr size_t limit = 8192;
+            if (count && count <= limit)
+                vector.reserve(std::min(limit, count + count / 8 + 4));
+        };
+        reserve(commands_, previous[0]);
+        reserve(surfaces_, previous[1]);
+        reserve(models_, previous[2]);
+        reserve(quads_, previous[3]);
+    }
+
+    bool ResolveModelPositions() const { return resolveModelPositions_; }
+
+    ModelProjection* BeginModelProjection(const Model& model) {
+        // Cache models whose triangle corners reuse enough vertex indices.
+        if (!cacheModelProjection_ || model.vertsPerFrame <= 0 ||
+            model.faces.size() <= static_cast<size_t>(model.vertsPerFrame)) return nullptr;
+        modelProjection_.clear();
+        modelProjection_.resize(static_cast<size_t>(model.vertsPerFrame));
+        return modelProjection_.data();
+    }
+
     void Surface(const ProjectedVertex& a, const ProjectedVertex& b, const ProjectedVertex& c,
                  const Zone& zone, int textureIndex, uint8_t hueGroup) {
+        if (probeDepth_) {
+            if (kNativeUsesFastRaster || width_ > Backbuffer::kWidth) {
+                RasterizeTriangleT<true, true>(nullptr, width_, probeDepth_, FullFrame(),
+                                               a, b, c, zone, textureIndex, hueGroup);
+            } else {
+                RasterizeTriangleT<false, true>(nullptr, width_, probeDepth_, FullFrame(),
+                                                a, b, c, zone, textureIndex, hueGroup);
+            }
+            return;
+        }
         if (gpu_) {
             const uint32_t params =
                 (static_cast<uint32_t>(textureIndex) & 0xffu) |
@@ -1165,7 +1371,7 @@ public:
         }
         if (!recording_) {
             RasterizeTriangle(*backbuffer_, *depthBuffer_, FullFrame(), a, b, c, zone, textureIndex,
-                              hueGroup);
+                              hueGroup, preparedRaster_);
             return;
         }
         surfaces_.push_back(SurfaceTri{a, b, c, &zone, textureIndex, hueGroup});
@@ -1175,6 +1381,22 @@ public:
     void ModelTriangle(const ProjectedVertex& a, const ProjectedVertex& b,
                        const ProjectedVertex& c, const Model& model, int skinIndex, bool asSkybox,
                        uint8_t* objectIds, uint8_t objectId, int flashLevel, const Zone* zone) {
+#ifdef SK_VITA_CPU_MODEL_CACHE
+        // Keep the direct path free of an extra bounding-box pass.
+        if (!gpu_ && recording_ && cacheModelProjection_ &&
+            !TinyModelTriangleMayCover(a, b, c, width_, height_))
+            return;
+#endif
+        if (probeDepth_) {
+            if (kNativeUsesFastRaster || width_ > Backbuffer::kWidth) {
+                RasterizeModelTriangleT<true, true>(nullptr, width_, probeDepth_, FullFrame(),
+                    a, b, c, model, skinIndex, false, probeIds_, objectId, -1, zone);
+            } else {
+                RasterizeModelTriangleT<false, true>(nullptr, width_, probeDepth_, FullFrame(),
+                    a, b, c, model, skinIndex, false, probeIds_, objectId, -1, zone);
+            }
+            return;
+        }
         if (gpu_) {
             GpuBatch& batch = GpuBatchFor(asSkybox ? GpuBatch::Kind::Sky : GpuBatch::Kind::Model,
                                           &model, skinIndex, asSkybox ? -1 : flashLevel);
@@ -1185,7 +1407,7 @@ public:
         }
         if (!recording_) {
             RasterizeModelTriangle(*backbuffer_, *depthBuffer_, FullFrame(), a, b, c, model,
-                                   skinIndex, asSkybox, objectIds, objectId, flashLevel, zone);
+                                   skinIndex, asSkybox, objectIds, objectId, flashLevel, zone, preparedRaster_);
             return;
         }
         models_.push_back(
@@ -1235,14 +1457,14 @@ public:
                 case Kind::Surface: {
                     const SurfaceTri& t = surfaces_[cmd.index];
                     RasterizeTriangle(*backbuffer_, *depthBuffer_, rows, t.a, t.b, t.c, *t.zone,
-                                      t.textureIndex, t.hueGroup);
+                                      t.textureIndex, t.hueGroup, preparedRaster_);
                     break;
                 }
                 case Kind::Model: {
                     const ModelTri& t = models_[cmd.index];
                     RasterizeModelTriangle(*backbuffer_, *depthBuffer_, rows, t.a, t.b, t.c,
                                            *t.model, t.skinIndex, t.asSkybox, t.objectIds,
-                                           t.objectId, t.flashLevel, t.zone);
+                                           t.objectId, t.flashLevel, t.zone, preparedRaster_);
                     break;
                 }
                 case Kind::Billboard:
@@ -1324,6 +1546,12 @@ private:
     std::vector<float>* depthBuffer_;
     bool recording_;
     GpuFrame* gpu_ = nullptr;  // M129
+    bool cacheModelProjection_ = false;
+    bool preparedRaster_ = false;
+    bool resolveModelPositions_ = false;
+    std::vector<ModelProjection> modelProjection_;
+    float* probeDepth_ = nullptr;
+    uint8_t* probeIds_ = nullptr;
     int width_ = 0, height_ = 0;
     std::vector<Command> commands_;
     std::vector<SurfaceTri> surfaces_;
@@ -1348,13 +1576,20 @@ private:
 // open. Zero for every caller before M15 (the skybox, and every entity
 // but a live door), so this is purely additive -- cosEntityYaw=1/
 // sinEntityYaw=0 reduces the new rotation to a no-op.
+struct ModelViewPosition {
+    ViewVertex view;
+    bool ready = false;
+};
+
 void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int skinIndex, float offsetTileX, float offsetTileY,
                   float offsetZ, float camX, float camY, float camZ, float cosYaw, float sinYaw,
                   float cosPitch, float sinPitch, float focalX, float focalY,
                   float entityYaw = 0.0f, float scale = 1.0f, int frameIndex = 0,
                   bool asSkybox = false, float rotA = 0.0f, float rotB = 0.0f,
                   uint8_t* objectIds = nullptr, uint8_t objectId = 0, int flashLevel = -1,
-                  int fogPercent = 100) {
+                  int fogPercent = 100, const ObjectProbeFrustum* probeFrustum = nullptr,
+                  std::vector<ModelViewPosition>* recordPositions = nullptr,
+                  const std::vector<ModelViewPosition>* reusePositions = nullptr) {
     // M35: see kModelForwardYawOffset -- a model's forward is its local
     // +Z, so a heading measured from world +X needs a quarter turn taken
     // out of it before it can be used as a rotation of the local axes.
@@ -1391,6 +1626,18 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         const float flatF = cx * cosYaw + cy * sinYaw;
         const float rforward = flatF * cosPitch - cz * sinPitch;
         const float rup = cz * cosPitch + flatF * sinPitch;
+        if (probeFrustum && std::isfinite(radius) && std::isfinite(rright) &&
+            std::isfinite(rforward) && std::isfinite(rup)) {
+            // Inflate for rounding in the per-vertex rotation, translation,
+            // camera transform and projection. Keep near-plane intersections
+            // on the original path because clipping uses interpolated vertices.
+            const float slack = 1e-5f * (1.0f + radius + std::fabs(offsetTileX) +
+                std::fabs(offsetTileY) + std::fabs(offsetZ / kTileScale) +
+                std::fabs(camX) + std::fabs(camY) + std::fabs(camZ));
+            const float paddedRadius = radius + slack;
+            if ((rforward - paddedRadius > kNearPlane || rforward + paddedRadius < kNearPlane) &&
+                probeFrustum->Excludes(rright, rup, rforward, paddedRadius)) return;
+        }
         // The screen maps |right| <= forward * (width/2 / focalX), which is
         // the wedge the two planes below bound; the plane normals carry a
         // 1/sqrt(1 + tan^2) the test folds in as `lenX`/`lenY`.
@@ -1444,6 +1691,74 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
     const float m8 = -cC * sB * sA - sC * cA;
     const float m9 = cC * sB * cA - sC * sA;
     const float m10 = cB * cC;
+    const float centerX = sink.width() * 0.5f;
+    const float centerY = sink.height() * 0.5f;
+    const auto toView = [&](const ModelVertex& vertex) {
+        // Keep the operand order of the original per-corner transform.
+        const float sxv = vertex.x * scale, syv = vertex.y * scale, szv = vertex.z * scale;
+        const float lx = m0 * sxv + m1 * syv + m2 * szv;
+        const float lup = m4 * sxv + m5 * syv + m6 * szv;
+        const float lz = m8 * sxv + m9 * syv + m10 * szv;
+        const float rx = offsetTileX + lx / kTileScale - camX;
+        const float ry = offsetTileY + lz / kTileScale - camY;
+        const float rz = (offsetZ + lup) / kTileScale - camZ;
+        const float flatForward = rx * cosYaw + ry * sinYaw;
+
+        ViewVertex out{};
+        out.right = rx * sinYaw - ry * cosYaw;
+        out.forward = flatForward * cosPitch - rz * sinPitch;
+        out.up = rz * cosPitch + flatForward * sinPitch;
+        out.light = static_cast<float>(kMaxLightLevel);
+        return out;
+    };
+    const auto project = [&](const ViewVertex& in) {
+        ProjectedVertex out;
+        out.invW = 1.0f / in.forward;
+        out.sx = centerX + in.right * focalX * out.invW;
+        out.sy = centerY - in.up * focalY * out.invW;
+        out.depthWorld = in.forward * kTileScale;
+        out.u = in.u * out.invW;
+        out.v = in.v * out.invW;
+        out.light = in.light;
+        out.fog = FogScalar(out.depthWorld, fogPercent);
+        return out;
+    };
+
+    if (recordPositions && model.vertsPerFrame > 0 &&
+        model.faces.size() > static_cast<size_t>(model.vertsPerFrame)) {
+        recordPositions->resize(static_cast<size_t>(model.vertsPerFrame));
+    }
+    const auto preparedView = [&](int index) {
+        if (reusePositions && !reusePositions->empty() && (*reusePositions)[index].ready)
+            return (*reusePositions)[index].view;
+        if (recordPositions && !recordPositions->empty()) {
+            ModelViewPosition& entry = (*recordPositions)[index];
+            if (!entry.ready) {
+                entry.view = toView(model.VertexAt(frameIndex, index));
+                entry.ready = true;
+            }
+            return entry.view;
+        }
+        return toView(model.VertexAt(frameIndex, index));
+    };
+
+    ModelProjection* cache = sink.BeginModelProjection(model);
+    const bool resolvedPositions = cache && sink.ResolveModelPositions();
+    bool allPositionsInFront = resolvedPositions;
+    if (resolvedPositions) {
+        bool anyInFront = false;
+        for (int index = 0; index < model.vertsPerFrame; ++index) {
+            ModelProjection& entry = cache[index];
+            entry.view = toView(model.VertexAt(frameIndex, index));
+            entry.ready = entry.view.forward >= kNearPlane;
+            if (entry.ready) entry.screen = project(entry.view);
+            anyInFront |= entry.ready;
+            allPositionsInFront &= entry.ready;
+        }
+        // No edge of a triangle can cross the near plane if all positions
+        // are outside it. The old polygon clip returned no corners.
+        if (!anyInFront) return;
+    }
     for (const ModelFace& face : model.faces) {
         if (face.vA < 0 || face.vB < 0 || face.vC < 0 ||
             face.vC >= model.vertsPerFrame || face.vB >= model.vertsPerFrame ||
@@ -1454,50 +1769,61 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
             continue;  // shouldn't happen (MODEL_FORMAT.md's index invariant), guard anyway
         }
 
-        // M28: sample the *current animation frame's* vertex block, not
-        // always frame 0 -- see world/model_archive.h's AnimationClip.
-        const ModelVertex* mv[3] = {&model.VertexAt(frameIndex, face.vA),
-                                     &model.VertexAt(frameIndex, face.vB),
-                                     &model.VertexAt(frameIndex, face.vC)};
-        const ModelUv* uv[3] = {&model.uvs[static_cast<size_t>(face.uA)],
-                                 &model.uvs[static_cast<size_t>(face.uB)],
-                                 &model.uvs[static_cast<size_t>(face.uC)]};
-
+        const int vertexIndices[3] = {face.vA, face.vB, face.vC};
+        const int uvIndices[3] = {face.uA, face.uB, face.uC};
+        if (resolvedPositions) {
+            const ModelProjection& va = cache[face.vA];
+            const ModelProjection& vb = cache[face.vB];
+            const ModelProjection& vc = cache[face.vC];
+            if (allPositionsInFront || (va.ready && vb.ready && vc.ready)) {
+                ProjectedVertex triangle[3];
+                for (int i = 0; i < 3; ++i) {
+                    triangle[i] = cache[vertexIndices[i]].screen;
+                    const ModelUv& uv = model.uvs[static_cast<size_t>(uvIndices[i])];
+                    triangle[i].u = (uv.u / 256.0f) * triangle[i].invW;
+                    triangle[i].v = (uv.v / 256.0f) * triangle[i].invW;
+                }
+                sink.ModelTriangle(triangle[0], triangle[1], triangle[2], model, skinIndex,
+                                   asSkybox, objectIds, objectId, flashLevel, &zone);
+                continue;
+            }
+            if (!va.ready && !vb.ready && !vc.ready) continue;
+        }
         ViewVertex vv3[3];
+        ProjectedVertex cachedTriangle[3];
+        bool allInFront = cache && !resolvedPositions;
         for (int i = 0; i < 3; ++i) {
-            // Local X/Z rotated about the model's own origin before the
-            // world-space offset/camera transform -- local Y (up) is
-            // untouched, matching a door swinging on a vertical hinge.
-            // Uniform per-instance scale about the model's own origin
-            // (SetScale's 8.8 value, PlacedEntity::scale) applied before
-            // the yaw rotation and world offset -- so a scaled creature
-            // still stands on the same ground point.
-            float sxv = mv[i]->x * scale, syv = mv[i]->y * scale, szv = mv[i]->z * scale;
-            // The three rows above, applied in the engine's own operand
-            // order: local (x, y, z) -> world (X, up, Y).
-            float lx = m0 * sxv + m1 * syv + m2 * szv;
-            float lup = m4 * sxv + m5 * syv + m6 * szv;
-            float lz = m8 * sxv + m9 * syv + m10 * szv;
+            const int vertexIndex = vertexIndices[i];
+            if (resolvedPositions) {
+                vv3[i] = cache[vertexIndex].view;
+            } else if (cache) {
+                ModelProjection& entry = cache[vertexIndex];
+                if (!entry.ready) {
+                    entry.view = preparedView(vertexIndex);
+                    if (entry.view.forward >= kNearPlane) entry.screen = project(entry.view);
+                    entry.ready = true;
+                }
+                vv3[i] = entry.view;
+                allInFront &= entry.view.forward >= kNearPlane;
+            } else {
+                vv3[i] = preparedView(vertexIndex);
+            }
+            const ModelUv& uv = model.uvs[static_cast<size_t>(uvIndices[i])];
+            vv3[i].u = uv.u / 256.0f;
+            vv3[i].v = uv.v / 256.0f;
+        }
 
-            float rx = offsetTileX + lx / kTileScale - camX;
-            float ry = offsetTileY + lz / kTileScale - camY;
-            float rz = (offsetZ + lup) / kTileScale - camZ;
-
-            vv3[i].right = rx * sinYaw - ry * cosYaw;
-            float flatForward = rx * cosYaw + ry * sinYaw;
-            // Pitch rotates the (forward, up) pair -- see Camera::pitch.
-            vv3[i].forward = flatForward * cosPitch - rz * sinPitch;
-            vv3[i].up = rz * cosPitch + flatForward * sinPitch;
-            vv3[i].u = uv[i]->u / 256.0f;
-            vv3[i].v = uv[i]->v / 256.0f;
-
-            // M89: no per-vertex cell light here any more. The actor
-            // pipeline has no light term at all -- see
-            // RasterizeModelTriangle -- so M35's tile-grid light lookup
-            // and the RGB scale it fed are both gone, and the only thing
-            // distance does to a model is fog it. `light` stays full for
-            // any caller that still reads it.
-            vv3[i].light = static_cast<float>(kMaxLightLevel);
+        // On an unclipped face ClipNear preserves corner order. Projection
+        // is identical for a shared position; UVs still belong to the face.
+        if (allInFront) {
+            for (int i = 0; i < 3; ++i) {
+                cachedTriangle[i] = cache[vertexIndices[i]].screen;
+                cachedTriangle[i].u = vv3[i].u * cachedTriangle[i].invW;
+                cachedTriangle[i].v = vv3[i].v * cachedTriangle[i].invW;
+            }
+            sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
+                               skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
+            continue;
         }
 
         // Same real near-plane clip the tile-grid pipeline above uses --
@@ -1509,16 +1835,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         if (clippedCount < 3) continue;
 
         ProjectedVertex pvc[4];
-        for (int i = 0; i < clippedCount; ++i) {
-            pvc[i].invW = 1.0f / clipped[i].forward;
-            pvc[i].sx = sink.width() * 0.5f + clipped[i].right * focalX * pvc[i].invW;
-            pvc[i].sy = sink.height() * 0.5f - clipped[i].up * focalY * pvc[i].invW;
-            pvc[i].depthWorld = clipped[i].forward * kTileScale;
-            pvc[i].u = clipped[i].u * pvc[i].invW;
-            pvc[i].v = clipped[i].v * pvc[i].invW;
-            pvc[i].light = clipped[i].light;  // M35
-            pvc[i].fog = FogScalar(pvc[i].depthWorld, fogPercent);  // M89, M123
-        }
+        for (int i = 0; i < clippedCount; ++i) pvc[i] = project(clipped[i]);
         for (int i = 1; i + 1 < clippedCount; ++i) {
             sink.ModelTriangle(pvc[0], pvc[i], pvc[i + 1], model, skinIndex, asSkybox, objectIds,
                                objectId, flashLevel, &zone);
@@ -1585,6 +1902,18 @@ void SubmitBillboard(TriangleSink& sink,
 
 }  // namespace
 
+struct ZoneRenderer::FramePreparation::Data {
+    std::vector<std::pair<int, int>> raycastTiles;
+    std::vector<std::pair<int, int>> visibleTiles;
+    std::vector<Face> faces;
+    std::vector<std::array<ViewVertex, 4>> faceVertices;
+    std::vector<const Model*> entityModels;
+    std::vector<std::vector<ModelViewPosition>> modelPositions;
+};
+
+ZoneRenderer::FramePreparation::FramePreparation() = default;
+ZoneRenderer::FramePreparation::~FramePreparation() = default;
+
 void ZoneRenderer::Render(Backbuffer& backbuffer, const Zone& zone, const Camera& camera,
                            const std::vector<PlacedEntity>& entities, ModelArchive* models,
                            const std::vector<SpriteBillboard>& billboards) const {
@@ -1628,20 +1957,48 @@ int ZoneRenderer::SceneLightBonus(int tx, int ty, uint32_t salt, bool* pinned) c
 void ZoneRenderer::RenderGpu(GpuFrame& frame, int width, int height, const Zone& zone,
                               const Camera& camera, const std::vector<PlacedEntity>& entities,
                               ModelArchive* models,
-                              const std::vector<SpriteBillboard>& billboards) const {
+                              const std::vector<SpriteBillboard>& billboards,
+                              FramePreparation* preparation, bool cacheModelProjection) const {
+    if (preparation) preparation->data_.reset();
     frame.Clear();
     frame.width = width;
     frame.height = height;
     frame.zone = &zone;
     frame.background565 = kBackgroundFill;
     if (width <= 0 || height <= 0) return;
-    RenderInternal(nullptr, &frame, width, height, zone, camera, entities, models, billboards);
+    if (preparation) preparation->data_ = std::make_unique<FramePreparation::Data>();
+    RenderInternal(nullptr, &frame, width, height, zone, camera, entities, models, billboards,
+                   false, nullptr, false, preparation ? preparation->data_.get() : nullptr,
+                   nullptr, cacheModelProjection);
+}
+
+void ZoneRenderer::RenderObjectProbes(int width, const Zone& zone, const Camera& camera,
+                                      const std::vector<PlacedEntity>& entities,
+                                      ModelArchive* models, double* traversalMs,
+                                      bool cullProbeModels, const FramePreparation* preparation) const {
+    static_assert(kProbeFirstY == ObjectProbeLayout::firstY &&
+                  kProbeYStep == ObjectProbeLayout::stepY &&
+                  kProbeCount == ObjectProbeLayout::count);
+    std::fill_n(m_ProbeObjectIds, kProbeCount, uint8_t{0});
+    m_ObjectProbesValid = true;
+    if (traversalMs) *traversalMs = 0.0;
+    if (!models || width < Backbuffer::kWidth ||
+        std::none_of(entities.begin(), entities.end(), [](const PlacedEntity& entity) {
+            return (entity.objectId & 0xff) != 0;
+        })) return;
+    RenderInternal(nullptr, nullptr, width, Backbuffer::kHeight, zone, camera, entities,
+                   models, {}, /*objectProbes=*/true, traversalMs, cullProbeModels, nullptr,
+                   preparation ? preparation->data_.get() : nullptr);
 }
 
 void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame, int targetWidth,
                                    int targetHeight, const Zone& zone, const Camera& camera,
                                    const std::vector<PlacedEntity>& entities, ModelArchive* models,
-                                   const std::vector<SpriteBillboard>& billboards) const {
+                                   const std::vector<SpriteBillboard>& billboards,
+                                   bool objectProbes, double* probeTraversalMs,
+                                   bool cullProbeModels, FramePreparation::Data* record,
+                                   const FramePreparation::Data* reuse,
+                                   bool cacheGpuModelProjection) const {
     // The engine's flat background fill: `Render3DScene` writes
     // `engine+0x630 | 0x7fff0000` into all 176*208 scene words when there
     // is no skybox to draw. Here it also backstops the skybox itself, which
@@ -1684,6 +2041,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     const size_t pixelCount = static_cast<size_t>(targetWidth) * targetHeight;
     std::vector<float>& depthBuffer = m_DepthBuffer;
     if (backbufferPtr) {
+        m_ObjectProbesValid = false;
         m_IdWidth = targetWidth;
         m_IdHeight = targetHeight;
         if (clearInBands) {
@@ -1701,7 +2059,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // same order and for the same reason. Replaces M6's fixed-radius
     // square scan, the last placeholder left in this pipeline.
     std::vector<std::pair<int, int>> visibleTiles;
-    if (fogPercent >= 100) {
+    if (reuse) {
+        visibleTiles = reuse->raycastTiles;
+    } else if (fogPercent >= 100) {
         visibleTiles = zone.RaycastVisibleTiles(camera.x, camera.y, camera.yaw);
     } else {
         size_t softCap = 0, hardCap = 0;  // M123
@@ -1709,6 +2069,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         visibleTiles =
             zone.RaycastVisibleTiles(camera.x, camera.y, camera.yaw, tier, softCap, hardCap);
     }
+    if (record) record->raycastTiles = visibleTiles;
     // M139, a port addition: the tiles around the camera, whatever their
     // bearing. The engine's fan is 140 degrees wide and passes through the
     // camera, so a surface more than ~70 degrees off the facing never enters
@@ -1813,9 +2174,41 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             }
         }
     }
-    std::vector<Face> faces = CollectFaces(zone, visibleTiles, camera.x, camera.y, camera.z);
+#ifdef SK_VITA_TILE_CULL
+    // Project the view cone onto the map. If the view includes the vertical
+    // axis, no horizontal cone can conservatively bound it.
+    const float tanHalfY = std::tan(camera.fovY * 0.5f);
+    const float minAhead = std::cos(camera.pitch) - tanHalfY * std::fabs(std::sin(camera.pitch));
+    if (minAhead > 0.001f) {
+        const float side = tanHalfY * targetWidth / targetHeight;
+        const float cx = std::cos(camera.yaw), cy = std::sin(camera.yaw);
+        const float eyeX = camera.x / kTileScale, eyeY = camera.y / kTileScale;
+        // Tile half-width plus the maximum half-tile corner nudge.
+        const float support = (std::fabs(cx) + std::fabs(cy)) * (minAhead + side) + 0.01f;
+        visibleTiles.erase(std::remove_if(visibleTiles.begin(), visibleTiles.end(),
+            [&](const std::pair<int, int>& tile) {
+                const float dx = tile.first + 0.5f - eyeX, dy = tile.second + 0.5f - eyeY;
+                const float ahead = dx * cx + dy * cy;
+                const float right = dx * cy - dy * cx;
+                return std::fabs(right) * minAhead > ahead * side + support;
+            }), visibleTiles.end());
+    }
+#endif
+    // Aspect-dependent visibility may produce different ordered tile lists.
+    const bool reuseFaces = reuse && visibleTiles == reuse->visibleTiles;
+    std::vector<Face> localFaces;
+    if (record) {
+        record->visibleTiles = std::move(visibleTiles);
+        record->faces = CollectFaces(zone, record->visibleTiles, camera.x, camera.y, camera.z);
+        record->faceVertices.resize(record->faces.size());
+        record->modelPositions.resize(entities.size());
+    } else if (!reuseFaces) {
+        localFaces = CollectFaces(zone, visibleTiles, camera.x, camera.y, camera.z);
+    }
+    const auto& faces = record ? record->faces : (reuseFaces ? reuse->faces : localFaces);
 
     float camX = camera.x / kTileScale, camY = camera.y / kTileScale, camZ = camera.z / kTileScale;
+    const bool limitModelDistance = cullDistantAzraModels && zone.name() == "azra";
     float cosYaw = std::cos(camera.yaw), sinYaw = std::sin(camera.yaw);
     float cosPitch = std::cos(camera.pitch), sinPitch = std::sin(camera.pitch);
     // forward = (cosYaw, sinYaw, 0); right = (sinYaw, -cosYaw, 0); up = (0,0,1)
@@ -1829,16 +2222,28 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // evaluates to exactly 104, i.e. `0x6800 >> 8`. See camera.h.
     float focalY = (targetHeight * 0.5f) / std::tan(camera.fovY * 0.5f);
     float focalX = focalY;
+    const bool useProbeFrustum = objectProbes && cullProbeModels &&
+                                 std::isfinite(focalX) && focalX > 0.0f;
+    const auto probeFrustum = useProbeFrustum
+        ? std::optional<ObjectProbeFrustum>(std::in_place, targetWidth, targetHeight, focalX, focalY)
+        : std::nullopt;
 
     // M119: every model the entities name, resolved here and not in the
     // passes below. The archive parses a model the first time it is asked
     // for it, which is a write, and the passes may run on several threads.
-    std::vector<const Model*> entityModels(entities.size(), nullptr);
-    if (models) {
+    std::vector<const Model*> localModels;
+    auto& resolvedModels = record ? record->entityModels : localModels;
+    if (!reuse && models) {
+        resolvedModels.resize(entities.size());
         for (size_t i = 0; i < entities.size(); ++i) {
-            entityModels[i] = models->GetModel(entities[i].modelArchiveIndex);
+            resolvedModels[i] = models->GetModel(entities[i].modelArchiveIndex);
         }
     }
+
+    const auto& entityModels = reuse ? reuse->entityModels : resolvedModels;
+
+    auto* modelSpans = gpuFrame ? gpuFrame->modelSpans : nullptr;
+    if (modelSpans) modelSpans->assign(entities.size(), {});
 
     // The frame's four passes -- sky, tile faces, models, billboards -- in
     // the engine's order, into `sink` (see TriangleSink).
@@ -1872,8 +2277,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             const Face& face = faces[faceIndex];
             const SurfaceRecord& sur = zone.surface(face.surIndex);
 
-            ViewVertex vv[4];
-            for (int i = 0; i < 4; ++i) {
+            std::array<ViewVertex, 4> localVertices;
+            auto& vv = record ? record->faceVertices[faceIndex] : localVertices;
+            for (int i = 0; !reuseFaces && i < 4; ++i) {
                 // Raw world units -- the frame the real engine does all of
                 // this in (positions, the .sur UV offsets, and the half-tile
                 // corner nudge are all expressed in it).
@@ -1965,7 +2371,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             // rasterized.
             constexpr int kQuadTriangles[2][3] = {{0, 1, 2}, {0, 2, 3}};
             for (const auto& tri : kQuadTriangles) {
-                ViewVertex vv3[3] = {vv[tri[0]], vv[tri[1]], vv[tri[2]]};
+                const auto& vertices = reuseFaces ? reuse->faceVertices[faceIndex] : vv;
+                ViewVertex vv3[3] = {vertices[tri[0]], vertices[tri[1]], vertices[tri[2]]};
 
                 ViewVertex clipped[4];
                 int clippedCount = ClipNear(vv3, 3, clipped, 4);
@@ -1990,8 +2397,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
 
         // M8: placed entities (props, monsters, doors, ...) resolved via
         // world/entity_types.h + world/model_archive.h -- see this class's
-        // header comment for what's simplified here (frame 0/skin 0 only,
-        // no orientation, no distance culling).
+        // header comment for how model coordinates map onto the world.
         if (models) {
             for (size_t entityIndex = entityBegin; entityIndex < entityEnd; ++entityIndex) {
                 const PlacedEntity& pe = entities[entityIndex];
@@ -2018,6 +2424,18 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 // panel, tall along its up axis).
                 float baseTileX = pe.x / kTileScale;
                 float baseTileY = pe.y / kTileScale;
+                if (limitModelDistance) {
+                    constexpr float kRangeTiles = 16.0f;
+                    const float dx = baseTileX - camX;
+                    const float dy = baseTileY - camY;
+                    const float distanceSq = dx * dx + dy * dy;
+                    if (distanceSq > kRangeTiles * kRangeTiles) {
+                        const float radius = std::sqrt(model->boundsRadiusSq) *
+                                             std::fabs(pe.scale) / kTileScale;
+                        const float maxDistance = kRangeTiles + radius;
+                        if (distanceSq > maxDistance * maxDistance) continue;
+                    }
+                }
                 // M71: `Actor3D_TransformAndSubmitModel`'s own `-0x40` -- see
                 // kEntityDrawZOffset. The offset is a *render* constant, not a
                 // position one, so it deliberately lives here rather than in
@@ -2031,12 +2449,23 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 // past the pixel buffer.
                 int skin =
                     (pe.skinIndex >= 0 && pe.skinIndex < model->skinCount) ? pe.skinIndex : 0;
+                const auto modelStart = modelSpans ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
+                const uint32_t first = modelSpans ? sink.gpuVertexCount() : 0;
                 SubmitModel(sink, zone, *model, skin, baseTileX,
                             baseTileY, baseZ, camX, camY, camZ, cosYaw, sinYaw, cosPitch, sinPitch, focalX, focalY,
                             pe.yaw, pe.scale, pe.frameIndex, /*asSkybox=*/false, pe.rotA, pe.rotB,
                             backbufferPtr ? m_ObjectIds.data() : nullptr,
                             static_cast<uint8_t>(pe.objectId & 0xFF),
-                            pe.flashLevel, fogPercent);
+                            pe.flashLevel, fogPercent, probeFrustum ? &*probeFrustum : nullptr,
+                            record ? &record->modelPositions[entityIndex] : nullptr,
+                            reuse ? &reuse->modelPositions[entityIndex] : nullptr);
+                if (modelSpans) {
+                    const auto elapsed = std::chrono::steady_clock::now() - modelStart;
+                    (*modelSpans)[entityIndex] = GpuModelSpan{
+                        first, sink.gpuVertexCount() - first,
+                        std::chrono::duration<double, std::milli>(elapsed).count()};
+                }
             }
         }
 
@@ -2089,7 +2518,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         std::vector<GpuFrame> parts(chunkCount);
         BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
             const size_t i = static_cast<size_t>(c);
-            TriangleSink sink(parts[i], targetWidth, targetHeight);
+            TriangleSink sink(parts[i], targetWidth, targetHeight, cacheGpuModelProjection);
             if (i < faceChunks) {
                 submitAll(sink, faces.size() * i / faceChunks, faces.size() * (i + 1) / faceChunks,
                           0, 0, /*tail=*/false);
@@ -2105,7 +2534,16 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         for (const GpuFrame& part : parts) total += part.vertices.size();
         gpuFrame->vertices.reserve(total);
         for (int pass = 0; pass < 2; ++pass) {
-            for (const GpuFrame& part : parts) {
+            for (size_t i = 0; i < parts.size(); ++i) {
+                const GpuFrame& part = parts[i];
+                if (modelSpans && pass == 1 && i >= faceChunks && i < faceChunks + entityChunks) {
+                    const size_t e = i - faceChunks;
+                    for (size_t j = entities.size() * e / entityChunks;
+                         j < entities.size() * (e + 1) / entityChunks; ++j) {
+                        auto& span = (*modelSpans)[j];
+                        if (span.vertexCount) span.firstVertex += static_cast<uint32_t>(gpuFrame->vertices.size());
+                    }
+                }
                 for (const GpuBatch& batch : part.batches) {
                     if ((batch.kind == GpuBatch::Kind::Sky) != (pass == 0)) continue;
                     GpuBatch merged = batch;
@@ -2130,9 +2568,34 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         m_Timings = Timings{msSince(frameStart), 0.0};
         return;
     }
+    if (objectProbes) {
+        float probeDepth[kProbeCount]{};
+        TriangleSink pick(targetWidth, height, probeDepth, m_ProbeObjectIds);
+        const auto traversalStart = probeTraversalMs ? Clock::now() : Clock::time_point{};
+        submitAll(pick, 0, faces.size(), 0, entities.size(), /*tail=*/false);
+        if (probeTraversalMs) *probeTraversalMs = msSince(traversalStart);
+        return;
+    }
     Backbuffer& backbuffer = *backbufferPtr;
+#ifdef SK_VITA_CPU_MODEL_CACHE
+    const bool cacheModelProjection = true;
+#else
+    const bool cacheModelProjection = false;
+#endif
+#ifdef SK_VITA_CPU_PREPARED_RASTER
+    const bool preparedRaster = true;
+#else
+    const bool preparedRaster = false;
+#endif
+#ifdef SK_VITA_CPU_MODE_TUNED
+    const bool modeTuned = true;
+#else
+    const bool modeTuned = false;
+#endif
+    const bool resolveModelPositions = modeTuned && bands == 1;
+    const bool reserveRecording = modeTuned && bands > 1;
     if (bands == 1) {
-        TriangleSink direct(backbuffer, depthBuffer, /*recording=*/false);
+        TriangleSink direct(backbuffer, depthBuffer, /*recording=*/false, cacheModelProjection, preparedRaster, resolveModelPositions);
         submitAll(direct, 0, faces.size(), 0, entities.size(), /*tail=*/true);
         m_Timings = Timings{msSince(frameStart), 0.0};
         m_Timings.faceCount = static_cast<int>(faces.size());
@@ -2161,9 +2624,14 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                                                           std::max<size_t>(1, entities.size() / 8))
                                        : 0;
     const size_t chunkCount = faceChunks + entityChunks + 1;
+    if (reserveRecording && (m_ReserveFaceChunks != faceChunks ||
+                                 m_RecordingCounts.size() != chunkCount)) {
+        m_ReserveFaceChunks = faceChunks;
+        m_RecordingCounts.assign(chunkCount, {});
+    }
     std::vector<std::unique_ptr<TriangleSink>> chunks(chunkCount);
     for (auto& chunk : chunks) {
-        chunk = std::make_unique<TriangleSink>(backbuffer, depthBuffer, /*recording=*/true);
+        chunk = std::make_unique<TriangleSink>(backbuffer, depthBuffer, /*recording=*/true, cacheModelProjection, preparedRaster, resolveModelPositions);
     }
     // M141: the serial head of `record`, timed right before the pool takes
     // the parallel half -- the raycast and the face build above cannot be
@@ -2172,6 +2640,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
         const size_t i = static_cast<size_t>(c);
         TriangleSink& sink = *chunks[i];
+        if (reserveRecording) sink.ReserveRecording(m_RecordingCounts[i]);
         if (i < faceChunks) {
             submitAll(sink, faces.size() * i / faceChunks, faces.size() * (i + 1) / faceChunks, 0, 0,
                       /*tail=*/false);
@@ -2190,8 +2659,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // Summed, not accumulated: `m_Timings` outlives the frame, and the
     // counter used to climb by one frame's worth of commands every render.
     m_Timings.commandCount = 0;
-    for (const auto& chunk : chunks) {
-        m_Timings.commandCount += static_cast<int>(chunk->commandCount());
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        m_Timings.commandCount += static_cast<int>(chunks[i]->commandCount());
+        if (reserveRecording) m_RecordingCounts[i] = chunks[i]->RecordingCounts();
     }
     const Clock::time_point rasterStart = Clock::now();
     BandPool::Shared().Run(bands, [&](int band) {

@@ -3,6 +3,10 @@
 #include <chrono>
 
 #include <SDL.h>
+#ifdef SK_VITA_GXM
+#include <psp2/ctrl.h>
+#include <cstdio>
+#endif
 
 namespace sk {
 
@@ -27,7 +31,11 @@ bool AxisPast(Sint16 value, Sint16 sign) {
 
 }  // namespace
 
-Gamepad::Gamepad() = default;
+Gamepad::Gamepad() {
+#ifdef SK_VITA_GXM
+    sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG);
+#endif
+}
 
 Gamepad::~Gamepad() {
     if (controller_) SDL_GameControllerClose(static_cast<SDL_GameController*>(controller_));
@@ -36,6 +44,42 @@ Gamepad::~Gamepad() {
 PadFrame Gamepad::Poll() {
     PadFrame frame;
 
+#ifdef SK_VITA_GXM
+    SceCtrlData sample{};
+    if (sceCtrlPeekBufferPositive(0, &sample, 1) > 0) {
+        frame.connected = true;
+        auto set = [&](PadControl control, bool held) {
+            frame.held[static_cast<size_t>(control)] = held;
+        };
+        set(PadControl::DpadUp, sample.buttons & SCE_CTRL_UP);
+        set(PadControl::DpadDown, sample.buttons & SCE_CTRL_DOWN);
+        set(PadControl::DpadLeft, sample.buttons & SCE_CTRL_LEFT);
+        set(PadControl::DpadRight, sample.buttons & SCE_CTRL_RIGHT);
+        set(PadControl::A, sample.buttons & SCE_CTRL_CROSS);
+        set(PadControl::B, sample.buttons & SCE_CTRL_CIRCLE);
+        set(PadControl::X, sample.buttons & SCE_CTRL_SQUARE);
+        set(PadControl::Y, sample.buttons & SCE_CTRL_TRIANGLE);
+        set(PadControl::LT, sample.buttons & SCE_CTRL_LTRIGGER);
+        set(PadControl::RT, sample.buttons & SCE_CTRL_RTRIGGER);
+        set(PadControl::Start, sample.buttons & SCE_CTRL_START);
+        set(PadControl::Back, sample.buttons & SCE_CTRL_SELECT);
+        constexpr int deadzone = kStickDeadzone / 256;
+        set(PadControl::LStickLeft, sample.lx < 128-deadzone);
+        set(PadControl::LStickRight, sample.lx > 128+deadzone);
+        set(PadControl::LStickUp, sample.ly < 128-deadzone);
+        set(PadControl::LStickDown, sample.ly > 128+deadzone);
+        set(PadControl::RStickLeft, sample.rx < 128-deadzone);
+        set(PadControl::RStickRight, sample.rx > 128+deadzone);
+        set(PadControl::RStickUp, sample.ry < 128-deadzone);
+        set(PadControl::RStickDown, sample.ry > 128+deadzone);
+        static bool loggedPress = false;
+        if (sample.buttons && !loggedPress) {
+            std::printf("GXM input: first button mask 0x%08x\n", unsigned(sample.buttons));
+            loggedPress = true;
+        }
+        return frame;
+    }
+#endif
     if (!controller_) {
         // Rescan at most once a second while nothing is connected (the
         // rationale the Win32 reader has -- see the header).

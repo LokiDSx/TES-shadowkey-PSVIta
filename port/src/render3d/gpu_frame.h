@@ -65,7 +65,15 @@ struct GpuBatch {
     int blendLevel = 0;
 };
 
+struct GpuModelSpan {
+    uint32_t firstVertex = 0;
+    uint32_t vertexCount = 0;
+    double hostSubmitModelMs = 0;
+};
+
 struct GpuFrame {
+    // Optional diagnostics indexed by the input entity. Batch boundaries are unchanged.
+    std::vector<GpuModelSpan>* modelSpans = nullptr;
     int width = 0, height = 0;  // the target the vertices were projected for
     const Zone* zone = nullptr;
     uint16_t background565 = 0;  // the flat fill under a zone with no sky

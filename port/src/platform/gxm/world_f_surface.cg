@@ -1,0 +1,27 @@
+float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCOORD2,
+            uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1) : COLOR {
+    float2 uv = uvw.xy / uvw.z;
+    // A detail step of 1, 2, 4 or 8 reproduces the surface mask.
+    float2 p = floor(frac(uv / 128.0) * (128.0 / mat.w)) * mat.w;
+#ifdef SK_VITA_GXM_HALF
+    half index = (half)tex2D(art, (p + mat.yz + 0.5) / 2048.0).r;
+#else
+    float index = tex2D(art, (p + mat.yz + 0.5) / 2048.0).r;
+#endif
+    float rung = clamp(floor(shade.x / 256.0), 4.0, 63.0) + shade.z;
+    float level = clamp(floor(shade.y / 4096.0), 0.0, 15.0);
+    float paletteRow = level * 64.0 + rung - 4.0;
+    // Point sampling the U8_R atlas returns an index normalized by 255.
+#ifdef SK_VITA_GXM_HALF
+    // All 256 bin centers are representable in half, and UNORM8
+    // rounding remains well within the half-texel point-sampling margin.
+    half paletteX = index * (255.0h / 256.0h) + (0.5h / 256.0h);
+    half4 color = (half4)tex2D(palette, float2(paletteX, (paletteRow + 0.5) / 1024.0));
+    clip(color.a - 0.5h);
+#else
+    float4 color = tex2D(palette, float2(index * (255.0 / 256.0) + 0.5 / 256.0,
+                                        (paletteRow + 0.5) / 1024.0));
+    clip(color.a - 0.5);
+#endif
+    return color;
+}

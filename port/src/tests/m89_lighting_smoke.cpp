@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "assets/zone_file.h"
+#include "platform/gxm/surface_palette.h"
 #include "world/zone.h"
 
 namespace {
@@ -403,6 +404,35 @@ int main() {
         sk::Zone empty;
         Check(!empty.hasFog(), "a zone with no .zfg reports no fog");
         CheckEq(empty.FogColor(15, 0x0abc), 0x0abc, "no fog table -- colours pass through");
+    }
+
+    std::printf("\n[6] GXM combined surface palette\n");
+    for (const char* name : {"azra", "snowline"}) {
+        sk::Zone zone;
+        Check(zone.Load(kScriptRoot, name), "load zone for combined palette checks");
+        const auto zlu = sk::LoadCompressedZoneFile(Path(name, ".zlu"));
+        const auto zfg = sk::LoadCompressedZoneFile(Path(name, ".zfg"));
+        if (zlu.size() < 67 * 512 || zfg.size() != 65536 * 2) {
+            Check(false, "combined palette fixture has complete source tables");
+            continue;
+        }
+
+        int mismatches = 0;
+        int transparentEntries = 0;
+        for (int fog = 0; fog < 16; ++fog) {
+            for (int rung = 4; rung <= 66; ++rung) {
+                const int row = fog * 64 + rung - 4;
+                for (int texel = 0; texel < 256; ++texel) {
+                    const uint16_t base = ReadU16(&zlu[(rung * 256 + texel) * 2]) & 0xfff;
+                    const uint16_t fogged = fog == 0 ? base : ReadU16(&zfg[(fog * 4096 + base) * 2]);
+                    const auto actual = sk::gxm::SurfacePaletteAt(zone, texel, row);
+                    if (actual.rgb444 != fogged || actual.opaque != (base != 0xf0f)) ++mismatches;
+                    if (!actual.opaque) ++transparentEntries;
+                }
+            }
+        }
+        CheckEq(mismatches, 0, "combined palette matches all original rung, texel and fog entries");
+        Check(transparentEntries > 0, "combined palette keeps chroma keys through fog");
     }
 
     std::printf("\n%d checks, %d failures -- %s\n", g_Checks, g_Failures,

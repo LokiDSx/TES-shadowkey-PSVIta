@@ -41,15 +41,18 @@
 //     at the pixels it covers, an occluded one does not, and the probe
 //     walk reads back what was drawn.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <string>
 #include <vector>
 
 #include "graphics/backbuffer.h"
 #include "render3d/camera.h"
+#include "render3d/gpu_frame.h"
 #include "render3d/zone_renderer.h"
 #include "simkin_bindings/combat.h"
 #include "simkin_bindings/monster_ai.h"
@@ -390,6 +393,90 @@ int main(int argc, char** argv) {
         if (nearest != 0) break;
     }
     Check(nearest == 7, "and with one creature behind another, the probe finds the near one");
+
+    using ProbeIds = std::array<uint8_t, std::size(kProbeY)>;
+    const auto readProbes = [&] {
+        ProbeIds ids{};
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = renderer.ObjectIdAt(kProbeX, kProbeY[i]);
+        }
+        return ids;
+    };
+    const auto renderProbes = [&](int width, const std::vector<sk::PlacedEntity>& targets,
+                                  bool cull) {
+        renderer.RenderObjectProbes(width, zone, camera, targets, &models, nullptr, cull);
+        return readProbes();
+    };
+    const int width = sk::Backbuffer::kWidth;
+    const ProbeIds fullFrame = readProbes();
+    const ProbeIds unculled = renderProbes(width, pair, false);
+    Check(fullFrame == unculled && renderProbes(width, pair, true) == unculled,
+          "both probe paths preserve all five full-frame IDs for overlapping actors");
+
+    const ProbeIds exposed = renderProbes(width, list, false);
+    sk::PlacedEntity blocker = list[0];
+    blocker.x -= 160.0f;
+    blocker.objectId = 0;
+    const std::vector<sk::PlacedEntity> occluded{blocker, list[0]};
+    const ProbeIds covered = renderProbes(width, occluded, false);
+    bool occludedProbe = false;
+    for (size_t i = 0; i < exposed.size(); ++i) {
+        occludedProbe |= exposed[i] == 7 && covered[i] == 0;
+    }
+    Check(occludedProbe && renderProbes(width, occluded, true) == covered,
+          "a zero-ID model blocks a previously visible actor probe in both paths");
+
+    auto near = list;
+    camera.pitch = 0.15f;
+    bool nearMatches = true;
+    bool nearHit = false;
+    for (float distance : {25.0f, 50.0f, 75.0f, 100.0f, 150.0f}) {
+        near[0].x = camera.x + distance;
+        for (float heightOffset : {-96.0f, 0.0f, 96.0f}) {
+            near[0].z = list[0].z + heightOffset;
+            const ProbeIds reference = renderProbes(width, near, false);
+            nearMatches &= renderProbes(width, near, true) == reference;
+            nearHit |= std::find(reference.begin(), reference.end(), 7) != reference.end();
+        }
+    }
+    Check(nearMatches && nearHit,
+          "the near-plane sweep with a tilted camera preserves visible actor IDs");
+    camera.pitch = 0.0f;
+
+    // Sweep a real actor over the probe column with both model and camera rotation.
+    // Keep off-column actors in the same frame and compare every row independently.
+    auto sweep = pair;
+    sweep[0].y += 2000.0f;
+    bool sweepHit = false;
+    bool sweepMiss = false;
+    sk::GpuFrame gpuFrame;
+    sk::ZoneRenderer::FramePreparation preparation;
+    for (int step = -8; step <= 8; ++step) {
+        sweep[1].y = camera.y + step * 32.0f;
+        sweep[1].yaw = step * 0.2f;
+        camera.yaw = step * 0.025f;
+        camera.pitch = step * 0.1f;
+        sweep[1].frameIndex = step + 8;
+        renderer.RenderGpu(gpuFrame, 460, 544, zone, camera, sweep, &models, {}, &preparation);
+        for (int viewWidth : {width, width + 64}) {
+            const ProbeIds reference = renderProbes(viewWidth, sweep, false);
+            const ProbeIds culled = renderProbes(viewWidth, sweep, true);
+            if (reference != culled) {
+                Check(false, "probe parity at sweep step " + std::to_string(step) +
+                                 " and width " + std::to_string(viewWidth));
+            }
+            renderer.RenderObjectProbes(viewWidth, zone, camera, sweep, &models,
+                                        nullptr, true, &preparation);
+            if (readProbes() != culled) {
+                Check(false, "shared preparation parity at sweep step " + std::to_string(step) +
+                                 " and width " + std::to_string(viewWidth));
+            }
+            sweepHit |= std::find(reference.begin(), reference.end(), 7) != reference.end();
+            sweepMiss |= reference == ProbeIds{};
+        }
+    }
+    Check(sweepHit && sweepMiss,
+          "moving the actor across the probe edge while turning produces hits and misses");
 
     std::printf("\nm84_melee_reach_smoke: %s (%d checks, %d failures)\n",
                 gFailures == 0 ? "PASSED" : "FAILED", gChecks, gFailures);

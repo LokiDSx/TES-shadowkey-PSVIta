@@ -90,6 +90,9 @@ public:
     D3D11Renderer* gpu();
     const std::string& gpuError() const;
     bool PresentGpuScene(const Backbuffer& layer, const Backbuffer& under);
+#ifdef SK_VITA_GXM_FAST
+    bool PresentCoveredGpuScene(const Backbuffer& layer);
+#endif
 
     // Whether this window is the one the user is using. A gamepad is read
     // whatever window has focus, so the game ignores it while it is in the

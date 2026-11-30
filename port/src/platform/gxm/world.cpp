@@ -1,0 +1,1135 @@
+#include "platform/gxm/world.h"
+#ifdef SK_VITA_GXM_COMBINED_LUT
+#include "platform/gxm/surface_palette.h"
+#endif
+#include "assets/sprite_archive.h"
+#include "graphics/viewport.h"
+#include "render3d/zone_renderer.h"
+#include "world/model_archive.h"
+#include "world/zone.h"
+#include <vita2d.h>
+#ifdef SK_VITA_GXM_HD
+#include "platform/sdl/render_report.h"
+#include <psp2/kernel/sysmem.h>
+#endif
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <memory>
+
+namespace sk::gxm {
+namespace {
+using Texture = std::unique_ptr<vita2d_texture, decltype(&vita2d_free_texture)>;
+Texture Empty() { return Texture(nullptr, vita2d_free_texture); }
+constexpr auto rgba = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+struct Program {
+    std::vector<char> bytes;
+    SceGxmShaderPatcherId id = nullptr;
+    const SceGxmProgram* data() const {
+        return reinterpret_cast<const SceGxmProgram*>(bytes.data());
+    }
+    bool load(const char* file) {
+        std::ifstream in(file, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(in), {});
+        return !bytes.empty() && sceGxmProgramCheck(data()) == 0 &&
+               sceGxmShaderPatcherRegisterProgram(vita2d_get_shader_patcher(), data(), &id) == 0;
+    }
+};
+struct Vertex {
+    float position[4], uvw[3], material[4], shading[4];
+};
+constexpr unsigned kDrawVertexLimit = 65535;  // Whole triangles in the U16 draw.
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+constexpr unsigned kPoolBytes = 12 * 1024 * 1024;
+struct IndexedDraw {
+    const Vertex* vertices;
+    const uint16_t* indices;
+};
+constexpr unsigned kVertexCacheSize = 256;
+struct VertexCacheEntry {
+    const GpuVertex* source = nullptr;
+    uint16_t index = 0;
+};
+static_assert(sizeof(GpuVertex) == 8 * sizeof(uint32_t));
+
+unsigned VertexCacheSlot(const GpuVertex& v) {
+    uint32_t bits[5];
+    std::memcpy(bits, &v, sizeof(bits)); // x, y, invW, uOverW, vOverW
+    const uint32_t key = bits[0] ^ (bits[1] * 31u) ^ (bits[2] * 73u) ^
+                         (bits[3] * 127u) ^ (bits[4] * 251u);
+    return ((key ^ (key >> 16)) * 0x9e3779b1u) >> 24;
+}
+#else
+constexpr unsigned kPoolBytes = 4 * 1024 * 1024;
+#endif
+
+Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) {
+    const unsigned slot = v.params & 255;
+    Vertex out{{2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
+               {v.uOverW, v.vOverW, v.invW},
+               {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
+               {v.light, v.fog, float((v.params>>8)&3), float(b.flashLevel)}};
+    if (b.model) {
+        out.material[0] = b.kind == GpuBatch::Kind::Sky ? 2 : 1;
+        out.material[1] = float(b.model->width);
+        out.material[2] = float(b.model->height);
+    } else if (b.sprite) {
+        out.material[0] = 3;
+        out.material[3] = b.blendMode == 1 ? b.blendLevel*0.25f : 1;
+    }
+    return out;
+}
+#ifdef SK_VITA_GXM_HD
+constexpr auto worldMsaa = SCE_GXM_MULTISAMPLE_2X;
+
+struct OffscreenTarget {
+    SceGxmRenderTarget* target = nullptr;
+    SceGxmColorSurface color{};
+    SceGxmDepthStencilSurface depth{};
+    SceUID memory = -1;
+    void* depthData = nullptr;
+    bool depthMapped = false;
+
+    ~OffscreenTarget() {
+        if (target) sceGxmDestroyRenderTarget(target);
+        if (depthMapped) sceGxmUnmapMemory(depthData);
+        if (memory >= 0) sceKernelFreeMemBlock(memory);
+    }
+};
+#else
+constexpr auto worldMsaa = SCE_GXM_MULTISAMPLE_NONE;
+#endif
+
+struct Skin {
+    Texture texture = Empty();
+    bool opaque = false;
+};
+struct BatchArt {
+    vita2d_texture* texture;
+    bool opaque = false;
+};
+
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+bool IsVegetation(const Model& model) {
+    // Resource IDs from the shipped models.txt. Check the skin separately.
+    switch (model.archiveIndex) {
+        case 0:    // fern
+        case 1:    // foxgloveplant
+        case 6:    // pinetree
+        case 83:   // witchtree
+        case 126:  // herbplant
+        case 136:  // DFtree
+        case 137:  // DFtree2
+        case 195:  // roots
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct IsolationCounts {
+    unsigned eligibleBatches = 0, eligibleTris = 0;
+    unsigned skippedBatches = 0, skippedTris = 0;
+
+    void Add(const IsolationCounts& frame) {
+        eligibleBatches += frame.eligibleBatches;
+        eligibleTris += frame.eligibleTris;
+        skippedBatches += frame.skippedBatches;
+        skippedTris += frame.skippedTris;
+    }
+};
+#endif
+
+struct State {
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    bool useIndexedWorld = false;
+    GeometryStats geometryStats{};
+    std::vector<IndexedDraw> indexedDraws;
+#endif
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+    enum class Pass { Clear, Sky, Surface, Cutout, Billboard, Count };
+    struct Shader {
+        Program program;
+        SceGxmFragmentProgram* fp = nullptr;
+    };
+    std::array<Shader, static_cast<size_t>(Pass::Count)> specialized;
+    bool useSpecialized = false;
+#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+    bool useRgb444 = false;
+    bool reportedRgb444Fallback = false;
+#endif
+    SceGxmFragmentProgram* Fragment(Pass pass) const {
+        return specialized[static_cast<size_t>(pass)].fp;
+    }
+#endif
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+    bool skipVegetation = false;
+#endif
+#ifdef SK_VITA_GXM_AUTOTEST
+    FrameTiming frameTiming{};
+#endif
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+    bool skipOpaqueModels = false;
+    std::array<IsolationCounts, 2> isolationFrame{}, isolationTotals{};
+#endif
+    Program vert, frag;
+    SceGxmVertexProgram* vp = nullptr;
+    SceGxmFragmentProgram* fp = nullptr;
+    Texture atlas = Empty(), palette = Empty(), fog = Empty(), scene = Empty(), overlay = Empty();
+    std::map<std::pair<const Model*,int>,Skin> skins;
+    std::map<const Sprite*,Texture> sprites;
+    unsigned long long serial = 0;
+    bool uploaded = false;
+    unsigned drawn = 0, failed = 0;
+    int sceneWidth = 0;
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    Program opaqueFrag;
+    SceGxmFragmentProgram* opaqueFp = nullptr;
+    bool useOpaque = false;
+    bool drawReady = false;
+    using OpaqueClock = std::chrono::steady_clock;
+    OpaqueClock::time_point statsStart{}, lastPresent{};
+    std::array<double, 9> frameStages{}, stageTotals{};
+    unsigned frames = 0;
+    unsigned modelBatches = 0, eligibleBatches = 0, opaqueBatches = 0;
+    unsigned modelTris = 0, eligibleTris = 0, opaqueTris = 0;
+    unsigned frameModelBatches = 0, frameEligibleBatches = 0, frameOpaqueBatches = 0;
+    unsigned frameModelTris = 0, frameEligibleTris = 0, frameOpaqueTris = 0;
+    unsigned coveredFrames = 0;
+#endif
+#ifdef SK_VITA_GXM_DIRECT
+    bool displaySceneOpen = false;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point statsSince{};
+    std::array<double, 5> stages{};
+    unsigned statsFrames = 0;
+#elif defined(SK_VITA_GXM_HD)
+    std::unique_ptr<OffscreenTarget> offscreen;
+#endif
+};
+std::unique_ptr<State> state;
+
+uint32_t Color444(unsigned c, unsigned alpha = 255) {
+    return RGBA8(((c >> 8) & 15)*17, ((c >> 4) & 15)*17, (c & 15)*17, alpha);
+}
+uint32_t Color565(unsigned c) {
+    unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
+    return RGBA8((r<<3)|(r>>2), (g<<2)|(g>>4), (b<<3)|(b>>2), 255);
+}
+template<class Pixel = uint32_t, class Fn>
+void Fill(vita2d_texture* tex, Fn pixel) {
+    auto* data = static_cast<uint8_t*>(vita2d_texture_get_datap(tex));
+    unsigned stride = vita2d_texture_get_stride(tex);
+    for (unsigned y=0; y<vita2d_texture_get_height(tex); ++y) {
+        auto* row = reinterpret_cast<Pixel*>(data + y*stride);
+        for (unsigned x=0; x<vita2d_texture_get_width(tex); ++x) row[x] = pixel(x,y);
+    }
+}
+bool Resize(Texture& tex, unsigned w, unsigned h, bool target = false,
+            SceGxmTextureFormat format = rgba) {
+    if (tex && vita2d_texture_get_width(tex.get())==w && vita2d_texture_get_height(tex.get())==h)
+        return true;
+    tex.reset(target ? vita2d_create_empty_texture_rendertarget(w,h,rgba)
+                     : vita2d_create_empty_texture_format(w,h,format));
+    if (tex) vita2d_texture_set_filters(tex.get(),SCE_GXM_TEXTURE_FILTER_POINT,SCE_GXM_TEXTURE_FILTER_POINT);
+    return bool(tex);
+}
+#if defined(SK_VITA_GXM_HD) && !defined(SK_VITA_GXM_DIRECT)
+bool ResizeOffscreen(State& s, unsigned width, unsigned height) {
+    if (s.offscreen && vita2d_texture_get_width(s.scene.get()) == width &&
+        vita2d_texture_get_height(s.scene.get()) == height) return true;
+
+    Texture resolved = Empty();
+    if (!Resize(resolved, width, height)) return false;
+
+    auto offscreen = std::make_unique<OffscreenTarget>();
+    const unsigned stride = vita2d_texture_get_stride(resolved.get()) / sizeof(uint32_t);
+    if (sceGxmColorSurfaceInit(&offscreen->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8,
+            SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
+            SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, stride,
+            vita2d_texture_get_datap(resolved.get())) < 0) return false;
+
+    const unsigned depthWidth = (width + SCE_GXM_TILE_SIZEX - 1) & ~(SCE_GXM_TILE_SIZEX - 1);
+    const unsigned depthHeight = (height + SCE_GXM_TILE_SIZEY - 1) & ~(SCE_GXM_TILE_SIZEY - 1);
+    // GXM 2x multisampling doubles depth samples along Y. The stride is unchanged.
+    const unsigned depthSize = depthWidth * depthHeight * 2 * sizeof(uint32_t);
+    const unsigned allocationSize = (depthSize + 4095) & ~4095u;
+    offscreen->memory = sceKernelAllocMemBlock("shadowkey_world_depth",
+        SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, allocationSize, nullptr);
+    if (offscreen->memory < 0 ||
+        sceKernelGetMemBlockBase(offscreen->memory, &offscreen->depthData) < 0 ||
+        sceGxmMapMemory(offscreen->depthData, allocationSize,
+            static_cast<SceGxmMemoryAttribFlags>(SCE_GXM_MEMORY_ATTRIB_READ | SCE_GXM_MEMORY_ATTRIB_WRITE)) < 0) return false;
+    offscreen->depthMapped = true;
+    if (sceGxmDepthStencilSurfaceInit(&offscreen->depth, SCE_GXM_DEPTH_STENCIL_FORMAT_S8D24,
+            SCE_GXM_DEPTH_STENCIL_SURFACE_TILED, depthWidth, offscreen->depthData, nullptr) < 0)
+        return false;
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&offscreen->depth, 0);
+
+    SceGxmRenderTargetParams params{};
+    params.width = width;
+    params.height = height;
+    params.scenesPerFrame = 1;
+    params.multisampleMode = worldMsaa;
+    params.driverMemBlock = -1;
+    if (sceGxmCreateRenderTarget(&params, &offscreen->target) < 0) return false;
+
+    s.offscreen = std::move(offscreen);
+    s.scene = std::move(resolved);
+    char details[104];
+    std::snprintf(details, sizeof(details), " | scene %ux%u | stride %u px | MSAA 2x",
+                  width, height, stride);
+    WriteRenderReport("GXM offscreen ready", 0, 0, details);
+    return true;
+}
+#endif
+
+bool UploadZone(const Zone& zone) {
+    State& s = *state;
+    if (s.uploaded && s.serial == zone.resourceSerial()) return true;
+    s.uploaded = false;
+    s.skins.clear();
+    s.sprites.clear();
+    if (!s.atlas) s.atlas.reset(vita2d_create_empty_texture_format(2048,2048,SCE_GXM_TEXTURE_FORMAT_U8_R));
+#ifdef SK_VITA_GXM_COMBINED_LUT
+    if (!s.atlas || !Resize(s.palette, kSurfacePaletteWidth, kSurfacePaletteHeight) ||
+        !Resize(s.fog, 256, 256)) return false;
+#else
+    if (!s.atlas || !Resize(s.palette,256,128) || !Resize(s.fog,256,256)) return false;
+#endif
+    vita2d_texture_set_filters(s.atlas.get(),SCE_GXM_TEXTURE_FILTER_POINT,SCE_GXM_TEXTURE_FILTER_POINT);
+    auto* data = static_cast<uint8_t*>(vita2d_texture_get_datap(s.atlas.get()));
+    unsigned pitch = vita2d_texture_get_stride(s.atlas.get());
+    std::memset(data,0,pitch*2048);
+    for (int slot=0; slot<256; ++slot) {
+        const auto* source = zone.textureSlotData(slot);
+        for (int y=0; y<128; ++y) {
+            auto* dest = data + ((slot/16)*128+y)*pitch + (slot%16)*128;
+            if (source) std::memcpy(dest,source+y*128,128);
+            else if (slot == zone.textureSlotCount())
+                for (int x=0; x<128; ++x) dest[x]=zone.TexelAt(slot,x,y);
+        }
+    }
+    Fill(s.palette.get(),[&](int x,int y) {
+#ifdef SK_VITA_GXM_COMBINED_LUT
+        if (y % 64 == kFlashRow) {
+            if (y / 64 < 14 && x < 16) return Color444(FlashRamps().entry[y / 64][x]);
+            return 0u;
+        }
+        const auto entry = SurfacePaletteAt(zone, x, y);
+        return Color444(entry.rgb444, entry.opaque ? 255 : 0);
+#else
+        if (y>=80 && y<94 && x<16) return Color444(FlashRamps().entry[y-80][x]);
+        int rung = std::clamp(y,4,63);
+        return Color444(zone.PaletteColor(std::clamp(y-rung,0,3),rung<<8,x));
+#endif
+    });
+    Fill(s.fog.get(),[&](int x,int y) {
+        return Color444(zone.FogColor(y/16,(y%16)*256+x));
+    });
+    s.serial = zone.resourceSerial();
+    s.uploaded = true;
+    return true;
+}
+BatchArt Art(const GpuBatch& batch) {
+    if (batch.kind == GpuBatch::Kind::Surface) return {state->atlas.get()};
+    if (batch.model) {
+        const auto key = std::make_pair(batch.model,batch.skinIndex);
+        auto& skin = state->skins.try_emplace(key).first->second;
+        if (!skin.texture) {
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+            skin.opaque = batch.model->width > 0 && batch.model->height > 0;
+#endif
+            auto readTexel = [&](int x,int y){
+                const auto color = batch.model->TexelAt(batch.skinIndex,x,y);
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+                // Classify the actual upload. TexelAt supplies the chroma key
+                // for invalid skins and any truncated portion of a skin.
+                skin.opaque &= (color & 0xfff) != 0xf0f;
+#endif
+                return color & 0xfff;
+            };
+            auto alpha = [](unsigned color) {
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+                if (state->useSpecialized && color == 0xf0f) return 0u;
+#endif
+                return 255u;
+            };
+#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+            if (state->useRgb444) {
+                if (Resize(skin.texture,batch.model->width,batch.model->height,
+                        false,SCE_GXM_TEXTURE_FORMAT_U4U4U4U4_ARGB)) {
+                    Fill<uint16_t>(skin.texture.get(),[&](int x,int y){
+                        const auto color = readTexel(x,y);
+                        return color | ((alpha(color) >> 4) << 12);
+                    });
+                    return {skin.texture.get(), skin.opaque};
+                }
+                if (!state->reportedRgb444Fallback) {
+                    WriteRenderReport("GXM model skin format", 0, 0,
+                                      " | ARGB4444 allocation failed | retrying RGBA8");
+                    state->reportedRgb444Fallback = true;
+                }
+            }
+#endif
+            if (Resize(skin.texture,batch.model->width,batch.model->height))
+                Fill(skin.texture.get(),[&](int x,int y){
+                    const auto color = readTexel(x,y);
+                    return Color444(color,alpha(color));
+                });
+        }
+        return {skin.texture.get(), skin.opaque};
+    }
+    if (!batch.sprite) return {nullptr};
+    const auto& sprite = *batch.sprite;
+    auto& tex = state->sprites.try_emplace(&sprite,Empty()).first->second;
+    if (!tex && Resize(tex,sprite.width,sprite.height))
+        Fill(tex.get(),[&](int x,int y){
+            size_t i = y*sprite.width+x;
+            return sprite.opaque[i] ? Color565(sprite.pixels[i]) : 0u;
+        });
+    return {tex.get()};
+}
+}
+
+bool Init() {
+#ifdef SK_VITA_GXM_DIRECT
+    vita2d_init_advanced_with_msaa(kPoolBytes, worldMsaa);
+#else
+    vita2d_init_advanced_with_msaa(kPoolBytes,SCE_GXM_MULTISAMPLE_NONE);
+#endif
+    if (!vita2d_get_context() || !vita2d_get_shader_patcher()) return false;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    // libvita2d's init return value does not report temporary-pool allocation.
+    vita2d_pool_reset();
+    const bool poolReady = vita2d_pool_memalign(16, 16) != nullptr;
+    vita2d_pool_reset();
+    if (!poolReady) {
+        WriteRenderReport("GXM indexed staging pool allocation failed", 0, 0, " | 12 MiB");
+        vita2d_fini();
+        return false;
+    }
+#endif
+    state = std::make_unique<State>();
+    auto& s = *state;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    s.useIndexedWorld = std::ifstream("ux0:/data/shadowkey/gxm-indexed-world").good();
+#endif
+    auto* patcher = vita2d_get_shader_patcher();
+    bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
+    SceGxmVertexAttribute attrs[4]{};
+    const char* names[] = {"position","sampleData","material","shade"};
+    const unsigned offsets[] = {0,4,7,11};
+    for (int i=0; ok && i<4; ++i) {
+        auto* param = sceGxmProgramFindParameterByName(s.vert.data(),names[i]);
+        if (!param) { ok=false; break; }
+        attrs[i] = {0,static_cast<uint16_t>(offsets[i]*sizeof(float)),SCE_GXM_ATTRIBUTE_FORMAT_F32,
+                    static_cast<uint8_t>(i==1 ? 3 : 4),
+                    static_cast<uint16_t>(sceGxmProgramParameterGetResourceIndex(param))};
+    }
+    SceGxmVertexStream stream{sizeof(Vertex),SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
+    SceGxmBlendInfo blend{};
+    blend.colorMask=SCE_GXM_COLOR_MASK_ALL;
+    blend.colorFunc=blend.alphaFunc=SCE_GXM_BLEND_FUNC_ADD;
+    blend.colorSrc=SCE_GXM_BLEND_FACTOR_SRC_ALPHA;
+    blend.colorDst=SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    blend.alphaSrc=SCE_GXM_BLEND_FACTOR_ONE;
+    blend.alphaDst=SCE_GXM_BLEND_FACTOR_ZERO;
+    if (!ok || sceGxmShaderPatcherCreateVertexProgram(patcher,s.vert.id,attrs,4,&stream,1,&s.vp)<0 ||
+        sceGxmShaderPatcherCreateFragmentProgram(patcher,s.frag.id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
+            worldMsaa,&blend,s.vert.data(),&s.fp)<0) {
+        std::printf("GXM world shader setup failed\n");
+        Shutdown();
+        return false;
+    }
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+    const bool specialize = !std::ifstream("ux0:/data/shadowkey/no-gxm-shader-specialization").good();
+    // Indexed in State::Pass order. Surface, sky, clear, and eligible masked
+    // models produce alpha one for all fragments that survive.
+    const char* passFiles[] = {"app0:world_f_clear.gxp", "app0:world_f_sky.gxp",
+                           "app0:world_f_surface.gxp", "app0:world_f_cutout.gxp",
+                           "app0:world_f_billboard.gxp"};
+    auto loadPasses = [&](bool half) {
+        for (size_t i = 0; i < s.specialized.size(); ++i) {
+            auto& shader = s.specialized[i];
+            const auto pass = static_cast<State::Pass>(i);
+            const auto* blendInfo = pass == State::Pass::Billboard ? &blend : nullptr;
+            const char* file = passFiles[i];
+#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+            if (half && pass == State::Pass::Surface) file = "app0:world_f_surface_half.gxp";
+            if (half && pass == State::Pass::Cutout) file = "app0:world_f_cutout_half.gxp";
+#endif
+            if (!shader.program.load(file) ||
+                sceGxmShaderPatcherCreateFragmentProgram(patcher, shader.program.id,
+                    SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, worldMsaa, blendInfo, s.vert.data(), &shader.fp) != 0) {
+                for (auto& partial : s.specialized) {
+                    if (partial.fp) sceGxmShaderPatcherReleaseFragmentProgram(patcher, partial.fp);
+                    if (partial.program.id) sceGxmShaderPatcherUnregisterProgram(patcher, partial.program.id);
+                    partial = {};
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+    bool halfActive = false;
+#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+    const bool halfRequested = specialize &&
+        !std::ifstream("ux0:/data/shadowkey/no-gxm-half-shaders").good();
+    halfActive = halfRequested && loadPasses(true);
+    WriteRenderReport("GXM shader precision mode", 0, 0,
+                      halfActive ? " | requested on | active mixed FP16/FP32" :
+                      halfRequested ? " | requested on | shader unavailable, SKVU shaders selected" :
+                                      " | requested off | SKVU shaders selected");
+#endif
+    const bool loaded = halfActive || (specialize && loadPasses(false));
+    s.useSpecialized = loaded;
+    WriteRenderReport("GXM shader specialization mode", 0, 0,
+                      loaded ? " | requested on | active specialized" :
+                      specialize ? " | requested on | shader unavailable, SKVR baseline active" :
+                                   " | requested off | SKVR baseline active");
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const bool requested = !std::ifstream("ux0:/data/shadowkey/no-gxm-opaque-models").good();
+    auto loadOpaque = [&](const char* file) {
+        if (!s.opaqueFrag.load(file)) return false;
+        if (sceGxmShaderPatcherCreateFragmentProgram(patcher,s.opaqueFrag.id,
+                SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,worldMsaa,nullptr,s.vert.data(),&s.opaqueFp) == 0)
+            return true;
+        sceGxmShaderPatcherUnregisterProgram(patcher, s.opaqueFrag.id);
+        s.opaqueFrag = {};
+        return false;
+    };
+#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+    const bool halfOpaque = requested && halfActive && loadOpaque("app0:world_f_opaque_half.gxp");
+    WriteRenderReport("GXM opaque shader precision mode", 0, 0,
+                      halfOpaque ? " | mixed FP16/FP32" : " | SKVU shader selected");
+    s.useOpaque = halfOpaque || (requested && loadOpaque("app0:world_f_opaque.gxp"));
+#else
+    s.useOpaque = requested && loadOpaque("app0:world_f_opaque.gxp");
+#endif
+    WriteRenderReport("GXM opaque mode", 0, 0,
+                      s.useOpaque ? " | requested on | active on" :
+                      requested ? " | requested on | shader unavailable, baseline active" :
+                                  " | requested off | active off");
+#endif
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+    s.skipVegetation = std::ifstream("ux0:/data/shadowkey/gxm-skip-cutout-vegetation").good();
+    s.skipOpaqueModels = std::ifstream("ux0:/data/shadowkey/gxm-skip-opaque-models").good();
+    char isolationMode[100];
+    std::snprintf(isolationMode, sizeof(isolationMode),
+                  " | skip cutout vegetation %s | skip opaque models %s",
+                  s.skipVegetation ? "on" : "off", s.skipOpaqueModels ? "on" : "off");
+    WriteRenderReport("GXM draw isolation mode", 0, 0, isolationMode);
+#endif
+#ifdef SK_VITA_GXM_HALF_EXPERIMENT
+    s.useRgb444 = !std::ifstream("ux0:/data/shadowkey/no-gxm-rgb444").good();
+    WriteRenderReport("GXM model skin format", 0, 0,
+                      s.useRgb444 ? " | ARGB4444 preferred" : " | RGBA8");
+#endif
+#ifdef SK_VITA_GXM_COMBINED_LUT
+    WriteRenderReport("GXM combined surface LUT", 0, 0, " | 256x1024 | palette and fog");
+#endif
+    std::printf("Renderer: GXM world\n");
+    return true;
+}
+bool Active() { return state && state->fp; }
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+void SetIndexedWorld(bool enabled) {
+    if (state) state->useIndexedWorld = enabled;
+}
+GeometryStats LastGeometryStats() {
+    return state ? state->geometryStats : GeometryStats{};
+}
+#endif
+#ifdef SK_VITA_GXM_AUTOTEST
+void SetSkipVegetation(bool enabled) {
+    if (state) state->skipVegetation = enabled;
+}
+FrameTiming LastFrameTiming() {
+    return state ? state->frameTiming : FrameTiming{};
+}
+#endif
+void Shutdown() {
+    if (!state) return;
+    vita2d_wait_rendering_done();
+    auto* p=vita2d_get_shader_patcher();
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+    for (auto& shader : state->specialized) {
+        if (shader.fp) sceGxmShaderPatcherReleaseFragmentProgram(p, shader.fp);
+        if (shader.program.id) sceGxmShaderPatcherUnregisterProgram(p, shader.program.id);
+    }
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (state->opaqueFp) sceGxmShaderPatcherReleaseFragmentProgram(p,state->opaqueFp);
+    if (state->opaqueFrag.id) sceGxmShaderPatcherUnregisterProgram(p,state->opaqueFrag.id);
+#endif
+    if (state->fp) sceGxmShaderPatcherReleaseFragmentProgram(p,state->fp);
+    if (state->vp) sceGxmShaderPatcherReleaseVertexProgram(p,state->vp);
+    if (state->frag.id) sceGxmShaderPatcherUnregisterProgram(p,state->frag.id);
+    if (state->vert.id) sceGxmShaderPatcherUnregisterProgram(p,state->vert.id);
+    std::printf("GXM world frames: %u, software fallbacks: %u\n",state->drawn,state->failed);
+    state.reset();
+    vita2d_fini();
+}
+bool Draw(const GpuFrame& frame) {
+    auto& s = *state;
+#ifdef SK_VITA_GXM_AUTOTEST
+    s.frameTiming = {};
+#endif
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    s.geometryStats = {};
+    s.indexedDraws.clear();
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    s.drawReady = false;
+    const auto frameStart = State::OpaqueClock::now();
+#endif
+#ifdef SK_VITA_GXM_DIRECT
+    const auto reuseStart = State::Clock::now();
+#endif
+    vita2d_wait_rendering_done();
+#ifdef SK_VITA_GXM_DIRECT
+    s.stages[0] += std::chrono::duration<double, std::milli>(State::Clock::now() - reuseStart).count();
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto reuseDone = State::OpaqueClock::now();
+#endif
+    ++s.failed;
+    s.sceneWidth = frame.width;
+    // A linear GXM colour surface needs an eight-pixel aligned stride.
+#if defined(SK_VITA_GXM_DIRECT)
+    if (!UploadZone(*frame.zone)) return false;
+    if (!s.drawn) {
+        char details[104];
+        std::snprintf(details, sizeof(details), " | viewport %ux%u | display stride 1024 px | MSAA 2x"
+#ifdef SK_VITA_GXM_DIRECT_NO_FULLSCREEN_CLEAR
+                      " | viewport and bars clear"
+#endif
+                      , unsigned(frame.width), unsigned(frame.height));
+        WriteRenderReport("GXM direct display world", 0, 0, details);
+    }
+#elif defined(SK_VITA_GXM_HD)
+    if (!ResizeOffscreen(s, frame.width, frame.height) || !UploadZone(*frame.zone)) return false;
+#else
+    if (!Resize(s.scene,(frame.width+7)&~7,frame.height,true) || !UploadZone(*frame.zone)) return false;
+#endif
+    std::vector<BatchArt> art;
+    art.reserve(frame.batches.size());
+    for (const auto& batch : frame.batches) {
+        art.push_back(Art(batch));
+        if (!art.back().texture) return false;
+    }
+#ifdef SK_VITA_GXM_AUTOTEST
+    const auto artDone = State::OpaqueClock::now();
+#endif
+    vita2d_pool_reset();
+    const size_t vertexBytes = frame.vertices.size() * sizeof(Vertex);
+    size_t bytes = vertexBytes;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    const size_t indexBytes = s.useIndexedWorld ? frame.vertices.size() * sizeof(uint16_t) : 0;
+    bytes += indexBytes;
+#endif
+    if (bytes+1024 > vita2d_pool_free_space()) return false;
+    auto* vertices = static_cast<Vertex*>(vita2d_pool_memalign(bytes ? bytes : sizeof(Vertex),16));
+    if (!vertices) return false;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    if (s.useIndexedWorld) {
+        auto* nextVertex = vertices;
+        // Reserve the worst-case vertex region so both streams can be written
+        // directly to GPU memory. Only the compacted prefix is used for draws.
+        auto* nextIndex = reinterpret_cast<uint16_t*>(vertices + frame.vertices.size());
+        for (const auto& b : frame.batches) {
+            for (unsigned j = 0; j < b.vertexCount;) {
+                const unsigned count = std::min(kDrawVertexLimit, b.vertexCount - j);
+                auto* chunkVertices = nextVertex;
+                s.indexedDraws.push_back({chunkVertices, nextIndex});
+                std::array<VertexCacheEntry, kVertexCacheSize> cache{};
+                for (unsigned k = 0; k < count; ++k) {
+                    const auto& v = frame.vertices[b.firstVertex + j + k];
+                    auto& entry = cache[VertexCacheSlot(v)];
+                    // Vertex attributes must compare bit-for-bit. A cache
+                    // collision only leads to packing the vertex again.
+                    if (!entry.source || std::memcmp(entry.source, &v, sizeof(v)) != 0) {
+                        entry = {&v, static_cast<uint16_t>(nextVertex - chunkVertices)};
+                        *nextVertex++ = PackVertex(v, b, frame.width, frame.height);
+                    }
+                    *nextIndex++ = entry.index;
+                }
+                j += count;
+            }
+        }
+        s.geometryStats.vertices = static_cast<unsigned>(nextVertex - vertices);
+        s.geometryStats.bytes = s.geometryStats.vertices * sizeof(Vertex) + indexBytes;
+    } else
+#endif
+    {
+        for (const auto& b : frame.batches) {
+            for (unsigned i = b.firstVertex; i < b.firstVertex + b.vertexCount; ++i)
+                vertices[i] = PackVertex(frame.vertices[i], b, frame.width, frame.height);
+        }
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+        s.geometryStats.vertices = static_cast<unsigned>(frame.vertices.size());
+        s.geometryStats.bytes = static_cast<unsigned>(vertexBytes);
+#endif
+    }
+#ifdef SK_VITA_GXM_HD
+    auto* clear = static_cast<Vertex*>(vita2d_pool_memalign(3 * sizeof(Vertex), 16));
+    if (!clear) return false;
+    const auto background = Color565(frame.background565);
+    constexpr float corners[3][2] = {{-1, -1}, {-1, 3}, {3, -1}};
+    for (unsigned i = 0; i < 3; ++i) {
+        clear[i] = {{corners[i][0], corners[i][1], 0, 1}, {0, 0, 1}, {-1, 0, 0, 0},
+                    {float(background & 255) / 255, float((background >> 8) & 255) / 255,
+                     float((background >> 16) & 255) / 255, 1}};
+    }
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto submitStart = State::OpaqueClock::now();
+    s.frameModelBatches = s.frameEligibleBatches = s.frameOpaqueBatches = 0;
+    s.frameModelTris = s.frameEligibleTris = s.frameOpaqueTris = 0;
+    auto* currentFp = s.fp;
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+    s.isolationFrame = {};
+#endif
+#endif
+    auto* ctx = vita2d_get_context();
+#ifdef SK_VITA_GXM_DIRECT
+    vita2d_start_drawing_advanced(nullptr, 0);
+    s.displaySceneOpen = true;
+#ifndef SK_VITA_GXM_DIRECT_NO_FULLSCREEN_CLEAR
+    sceGxmSetViewport(ctx, 480, 480, 272, -272, 0.5f, 0.5f);
+    sceGxmSetFrontDepthFunc(ctx, SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_DISABLED);
+    vita2d_set_clear_color(0xff000000);
+    vita2d_clear_screen();
+#endif
+#else
+    if (sceGxmBeginScene(ctx, 0, s.offscreen->target, nullptr, nullptr, nullptr,
+                         &s.offscreen->color, &s.offscreen->depth) < 0) return false;
+#endif
+#else
+    sceGxmDepthStencilSurfaceSetBackgroundDepth(&s.scene->gxm_sfd,0);
+    vita2d_set_clear_color(Color565(frame.background565));
+    vita2d_start_drawing_advanced(s.scene.get(),0);
+    auto* ctx=vita2d_get_context();
+#endif
+    sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+#ifndef SK_VITA_GXM_HD
+    vita2d_clear_screen();
+#endif
+#ifdef SK_VITA_GXM_DIRECT
+    const auto viewport = FitPreservingAspect(960, 544, frame.width, frame.height);
+    sceGxmSetViewport(ctx, viewport.x + viewport.width * 0.5f, viewport.width * 0.5f,
+                      viewport.y + viewport.height * 0.5f, -viewport.height * 0.5f, 0, 1);
+#else
+    sceGxmSetViewport(ctx,frame.width*0.5f,frame.width*0.5f,frame.height*0.5f,-frame.height*0.5f,0,1);
+#endif
+    sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
+    sceGxmSetVertexProgram(ctx,s.vp);
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+    if (s.useSpecialized)
+        currentFp = s.Fragment(State::Pass::Clear);
+    sceGxmSetFragmentProgram(ctx,currentFp);
+#else
+    sceGxmSetFragmentProgram(ctx,s.fp);
+#endif
+    sceGxmSetFragmentTexture(ctx,1,&s.palette->gxm_tex);
+    sceGxmSetFragmentTexture(ctx,2,&s.fog->gxm_tex);
+    bool ok=true;
+#ifdef SK_VITA_GXM_HD
+    // Use the 2x world fragment program to clear this target. The libvita2d
+    // display clear program remains single-sampled.
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    // The clear shader branch has no texture read. Give Vita3K the same
+    // RGBA first binding in both A/B modes for the shared generic shader.
+    sceGxmSetFragmentTexture(ctx,0,&s.palette->gxm_tex);
+#else
+    sceGxmSetFragmentTexture(ctx,0,&s.atlas->gxm_tex);
+#endif
+#ifdef SK_VITA_GXM_DIRECT
+    // The display target owns its depth surface. Clear our viewport to the
+    // far depth explicitly before the world's reversed depth test.
+    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+#endif
+    sceGxmSetVertexStream(ctx, 0, clear);
+    ok = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16,
+                    vita2d_get_linear_indices(), 3) >= 0;
+#endif
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    auto indexedDraw = s.indexedDraws.begin();
+#endif
+    for (size_t i=0; ok && i<frame.batches.size(); ++i) {
+        const auto& b=frame.batches[i];
+        bool sky=b.kind==GpuBatch::Kind::Sky;
+        sceGxmSetFrontDepthFunc(ctx,sky ? SCE_GXM_DEPTH_FUNC_ALWAYS : SCE_GXM_DEPTH_FUNC_GREATER);
+        sceGxmSetFrontDepthWriteEnable(ctx,sky ? SCE_GXM_DEPTH_WRITE_DISABLED : SCE_GXM_DEPTH_WRITE_ENABLED);
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        const bool model = b.kind == GpuBatch::Kind::Model;
+        // Flash rows 0..13, like the fog texture, always return alpha one.
+        const bool eligible = model && art[i].opaque && b.flashLevel < 14;
+        const bool opaque = s.useOpaque && eligible;
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+        const bool vegetation = model && b.model && !art[i].opaque &&
+                                b.flashLevel < 14 && IsVegetation(*b.model);
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+        const bool skipDraw = (vegetation && s.skipVegetation) || (eligible && s.skipOpaqueModels);
+#else
+        const bool skipDraw = vegetation && s.skipVegetation;
+#endif
+#ifdef SK_VITA_GXM_AUTOTEST
+        if (vegetation) {
+            ++s.frameTiming.vegetationBatches;
+            s.frameTiming.vegetationTriangles += b.vertexCount / 3;
+        }
+#endif
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+        if (vegetation || eligible) {
+            auto& counts = s.isolationFrame[vegetation ? 0 : 1];
+            const unsigned tris = b.vertexCount / 3;
+            ++counts.eligibleBatches;
+            counts.eligibleTris += tris;
+            counts.skippedBatches += skipDraw;
+            counts.skippedTris += skipDraw ? tris : 0;
+        }
+#endif
+        const bool opaqueSubmitted = opaque && !skipDraw;
+#else
+        const bool opaqueSubmitted = opaque;
+#endif
+        s.frameModelBatches += model;
+        s.frameEligibleBatches += eligible;
+        s.frameOpaqueBatches += opaqueSubmitted;
+        s.frameModelTris += model ? b.vertexCount / 3 : 0;
+        s.frameEligibleTris += eligible ? b.vertexCount / 3 : 0;
+        s.frameOpaqueTris += opaqueSubmitted ? b.vertexCount / 3 : 0;
+        auto* fp = opaque ? s.opaqueFp : s.fp;
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+        if (s.useSpecialized) {
+            switch (b.kind) {
+            case GpuBatch::Kind::Surface:
+                fp = s.Fragment(State::Pass::Surface);
+                break;
+            case GpuBatch::Kind::Sky:
+                fp = s.Fragment(State::Pass::Sky);
+                break;
+            case GpuBatch::Kind::Billboard:
+                fp = s.Fragment(State::Pass::Billboard);
+                break;
+            case GpuBatch::Kind::Model:
+                if (!art[i].opaque && b.flashLevel < 14)
+                    fp = s.Fragment(State::Pass::Cutout);
+                break;
+            }
+        }
+#endif
+        if (fp != currentFp) {
+            sceGxmSetFragmentProgram(ctx, fp);
+            currentFp = fp;
+        }
+#endif
+        sceGxmSetFragmentTexture(ctx,0,&art[i].texture->gxm_tex);
+        for (unsigned j=0; j<b.vertexCount && ok;) {
+            const unsigned count = std::min(kDrawVertexLimit, b.vertexCount - j);
+            const Vertex* stream = vertices + b.firstVertex + j;
+            const uint16_t* indices = vita2d_get_linear_indices();
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+            if (s.useIndexedWorld) {
+                stream = indexedDraw->vertices;
+                indices = indexedDraw->indices;
+                ++indexedDraw;
+            }
+#endif
+            sceGxmSetVertexStream(ctx,0,stream);
+#if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST)
+            if (!skipDraw)
+#endif
+            {
+                ok = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16,
+                                indices, count) >= 0;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+                if (ok) {
+                    ++s.geometryStats.drawCalls;
+                    s.geometryStats.indices += count;
+                }
+#endif
+            }
+            j+=count;
+        }
+    }
+    sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
+    sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+#if defined(SK_VITA_GXM_DIRECT)
+    if (!ok) {
+        vita2d_end_drawing();
+        s.displaySceneOpen = false;
+    }
+#elif defined(SK_VITA_GXM_HD)
+#if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_AUTOTEST)
+    const auto worldEndStart = State::OpaqueClock::now();
+#endif
+    if (sceGxmEndScene(ctx, nullptr, nullptr) < 0) ok = false;
+    // The submitted scene owns its textures and pool vertices until Present.
+    // The CPU may rebuild the underlay and HUD before waiting for the resolve.
+#else
+    vita2d_end_drawing();
+    vita2d_wait_rendering_done();
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (ok) {
+        const auto end = State::OpaqueClock::now();
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        s.frameStages[0] = ms(reuseDone - frameStart);
+        s.frameStages[1] = ms(submitStart - reuseDone);
+        s.frameStages[2] = ms(end - submitStart);
+#ifdef SK_VITA_GXM_AUTOTEST
+        s.frameTiming.priorWaitMs = s.frameStages[0];
+        s.frameTiming.worldArtMs = ms(artDone - reuseDone);
+        s.frameTiming.vertexPackMs = ms(submitStart - artDone);
+        s.frameTiming.worldDrawMs = ms(worldEndStart - submitStart);
+        s.frameTiming.worldEndMs = ms(end - worldEndStart);
+#endif
+#ifdef SK_VITA_GXM_PROBE_CULL
+        MeasureFrameStage(FrameStage::PriorWait, reuseDone - frameStart);
+        MeasureFrameStage(FrameStage::Prepare, submitStart - reuseDone);
+        MeasureFrameStage(FrameStage::WorldDraw, worldEndStart - submitStart);
+        MeasureFrameStage(FrameStage::WorldEnd, end - worldEndStart);
+#endif
+        s.drawReady = true;
+    }
+#endif
+    if (ok) { --s.failed; ++s.drawn; }
+    return ok;
+}
+bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) {
+    auto& s=*state;
+#ifdef SK_VITA_GXM_AUTOTEST
+    s.frameTiming.presented = false;
+#endif
+    const bool showScene = under || coveredHud;
+#ifdef SK_VITA_GXM_PROBE_CULL
+    if (!showScene) ResetMeasuredFrame();
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto presentStart = State::OpaqueClock::now();
+    if (!showScene) {
+        s.lastPresent = {};
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+        s.isolationTotals = {};
+#endif
+        s.frames = 0;
+        s.stageTotals = {};
+        s.modelBatches = s.eligibleBatches = s.opaqueBatches = 0;
+        s.modelTris = s.eligibleTris = s.opaqueTris = 0;
+        s.coveredFrames = 0;
+    }
+#endif
+#if defined(SK_VITA_GXM_DIRECT)
+    if (showScene && !s.displaySceneOpen) return false;
+    if (!showScene) vita2d_wait_rendering_done();
+    const auto overlayStart = State::Clock::now();
+#elif defined(SK_VITA_GXM_HD)
+    // Draw drained the previous display before submitting this world. Its
+    // offscreen scene never reads the overlay. Menu frames have no such drain.
+    if (!showScene) vita2d_wait_rendering_done();
+#else
+    vita2d_wait_rendering_done();
+#endif
+    if (!Resize(s.overlay,layer.width(),layer.height())) {
+#ifdef SK_VITA_GXM_DIRECT
+        if (s.displaySceneOpen) {
+            vita2d_end_drawing();
+            s.displaySceneOpen = false;
+        }
+#endif
+        return false;
+    }
+    Fill(s.overlay.get(),[&](int x,int y){
+        if (coveredHud) {
+            const auto coverage = layer.CoverageRow(y)[x];
+            return coverage ? Color565(layer.Row(y)[x]) : 0u;
+        }
+        int i=y*layer.width()+x;
+        auto c=layer.Data()[i];
+        return under && c==under->Data()[i] ? 0u : Color565(c);
+    });
+#if defined(SK_VITA_GXM_DIRECT)
+    const auto overlayReady = State::Clock::now();
+#elif defined(SK_VITA_GXM_HD)
+    // The display samples the resolved scene and reuses the shared vertex pool.
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto resolveStart = State::OpaqueClock::now();
+#endif
+    if (showScene) vita2d_wait_rendering_done();
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto resolveDone = State::OpaqueClock::now();
+#endif
+#endif
+    const auto v=FitPreservingAspect(960,544,layer.width(),layer.height());
+#ifdef SK_VITA_GXM_DIRECT
+    // Draw has already recorded the world using this pool. The HUD is
+    // appended to that scene, so its vertices remain live through EndScene.
+    if (!showScene) vita2d_start_drawing();
+    sceGxmSetViewport(vita2d_get_context(),480,480,272,-272,0.5f,0.5f);
+    if (!showScene) {
+        vita2d_set_clear_color(0xff000000);
+        vita2d_clear_screen();
+    } else {
+        // Black bars also mask geometry outside the projection rectangle.
+        if (v.x) vita2d_draw_rectangle(0, 0, v.x, 544, 0xff000000);
+        if (v.x + v.width < 960)
+            vita2d_draw_rectangle(v.x + v.width, 0, 960 - v.x - v.width, 544, 0xff000000);
+        if (v.y) vita2d_draw_rectangle(v.x, 0, v.width, v.y, 0xff000000);
+        if (v.y + v.height < 544)
+            vita2d_draw_rectangle(v.x, v.y + v.height, v.width, 544 - v.y - v.height, 0xff000000);
+    }
+#else
+    vita2d_pool_reset();
+    vita2d_set_clear_color(0xff000000);
+    vita2d_start_drawing();
+    sceGxmSetViewport(vita2d_get_context(),480,480,272,-272,0.5f,0.5f);
+    vita2d_clear_screen();
+#endif
+    auto blit=[&](vita2d_texture* tex){
+        vita2d_draw_texture_scale(tex,v.x,v.y,float(v.width)/vita2d_texture_get_width(tex),
+                                  float(v.height)/vita2d_texture_get_height(tex));
+    };
+#ifndef SK_VITA_GXM_DIRECT
+    if (showScene) {
+        int h = vita2d_texture_get_height(s.scene.get());
+        vita2d_draw_texture_part_scale(s.scene.get(),v.x,v.y,0,0,s.sceneWidth,h,
+                                       float(v.width)/s.sceneWidth,float(v.height)/h);
+    }
+#endif
+    blit(s.overlay.get());
+#ifdef SK_VITA_GXM_PROBE_CULL
+    if (showScene) MeasurePresentCalls(true);
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto hudDone = State::OpaqueClock::now();
+#endif
+#ifdef SK_VITA_GXM_DIRECT
+    const auto hudSubmitted = State::Clock::now();
+#endif
+    vita2d_end_drawing();
+#ifdef SK_VITA_GXM_DIRECT
+    s.displaySceneOpen = false;
+    const auto sceneEnded = State::Clock::now();
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const auto endScene = State::OpaqueClock::now();
+#endif
+    vita2d_swap_buffers();
+#ifdef SK_VITA_GXM_PROBE_CULL
+    if (showScene) MeasurePresentCalls(false);
+#endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (showScene && s.drawReady) {
+        const auto done = State::OpaqueClock::now();
+#ifdef SK_VITA_GXM_PROBE_CULL
+        MeasureFrameStage(FrameStage::Overlay, resolveStart - presentStart);
+        MeasureFrameStage(FrameStage::ResolveWait, resolveDone - resolveStart);
+        MeasureFrameStage(FrameStage::Composite, hudDone - resolveDone);
+        MeasureFrameStage(FrameStage::DisplayEnd, endScene - hudDone);
+        MeasureFrameStage(FrameStage::Swap, done - endScene);
+        EndMeasuredFrame(done);
+#endif
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+#ifdef SK_VITA_GXM_AUTOTEST
+        s.frameTiming.overlayMs = ms(resolveStart - presentStart);
+        s.frameTiming.resolveWaitMs = ms(resolveDone - resolveStart);
+        s.frameTiming.compositeMs = ms(hudDone - resolveDone);
+        s.frameTiming.displayEndMs = ms(endScene - hudDone);
+        s.frameTiming.swapMs = ms(done - endScene);
+        s.frameTiming.presented = true;
+#endif
+        if (s.lastPresent != State::OpaqueClock::time_point{}) {
+            if (!s.frames) s.statsStart = s.lastPresent;
+            s.frameStages[3] = ms(resolveStart - presentStart);
+            s.frameStages[4] = ms(resolveDone - resolveStart);
+            s.frameStages[5] = ms(hudDone - resolveDone);
+            s.frameStages[6] = ms(endScene - hudDone);
+            s.frameStages[7] = ms(done - endScene);
+            s.frameStages[8] = ms(done - s.lastPresent);
+            for (size_t i = 0; i < s.stageTotals.size(); ++i) s.stageTotals[i] += s.frameStages[i];
+            ++s.frames;
+            s.modelBatches += s.frameModelBatches;
+            s.eligibleBatches += s.frameEligibleBatches;
+            s.opaqueBatches += s.frameOpaqueBatches;
+            s.modelTris += s.frameModelTris;
+            s.eligibleTris += s.frameEligibleTris;
+            s.opaqueTris += s.frameOpaqueTris;
+            s.coveredFrames += coveredHud;
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+            for (size_t i = 0; i < s.isolationTotals.size(); ++i)
+                s.isolationTotals[i].Add(s.isolationFrame[i]);
+#endif
+            if (done - s.statsStart >= std::chrono::seconds(5)) {
+                const double n = s.frames;
+                const auto& t = s.stageTotals;
+                char details[294];
+                std::snprintf(details, sizeof(details),
+                    " | %s | frame %.2f | prior wait %.2f | prep %.2f | world submit/end %.2f | overlay %.2f | resolve wait %.2f | HUD submit %.2f | display end %.2f | swap %.2f | opaque/eligible/model batches %.1f/%.1f/%.1f tris %.1f/%.1f/%.1f | covered %u/%u",
+                    s.useOpaque ? "opaque" : "baseline", t[8]/n,t[0]/n,t[1]/n,t[2]/n,
+                    t[3]/n,t[4]/n,t[5]/n,t[6]/n,t[7]/n,
+                    s.opaqueBatches/n,s.eligibleBatches/n,s.modelBatches/n,
+                    s.opaqueTris/n,s.eligibleTris/n,s.modelTris/n,s.coveredFrames,s.frames);
+                WriteRenderReport("GXM opaque A/B (ms/frame)", s.frames,
+                                  t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7], details);
+#ifdef SK_VITA_GXM_DRAW_ISOLATION
+                const auto& vegetation = s.isolationTotals[0];
+                const auto& opaque = s.isolationTotals[1];
+                char isolation[300];
+                std::snprintf(isolation, sizeof(isolation),
+                    " | cutout vegetation %s | batches skipped/eligible %u/%u | tris skipped/eligible %u/%u"
+                    " | opaque models %s | batches skipped/eligible %u/%u | tris skipped/eligible %u/%u",
+                    s.skipVegetation ? "skip" : "draw",
+                    vegetation.skippedBatches, vegetation.eligibleBatches,
+                    vegetation.skippedTris, vegetation.eligibleTris,
+                    s.skipOpaqueModels ? "skip" : "draw",
+                    opaque.skippedBatches, opaque.eligibleBatches,
+                    opaque.skippedTris, opaque.eligibleTris);
+                WriteRenderReport("GXM draw isolation (totals)", s.frames, 0, isolation);
+                s.isolationTotals = {};
+#endif
+                s.frames = 0;
+                s.stageTotals = {};
+                s.modelBatches = s.eligibleBatches = s.opaqueBatches = 0;
+                s.modelTris = s.eligibleTris = s.opaqueTris = 0;
+                s.coveredFrames = 0;
+            }
+        }
+        s.lastPresent = done;
+        s.drawReady = false;
+    }
+#endif
+#ifdef SK_VITA_GXM_DIRECT
+    if (showScene) {
+        const auto done = State::Clock::now();
+        const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
+        s.stages[1] += ms(overlayReady - overlayStart);
+        s.stages[2] += ms(hudSubmitted - overlayReady);
+        s.stages[3] += ms(sceneEnded - hudSubmitted);
+        s.stages[4] += ms(done - sceneEnded);
+        if (!s.statsFrames++) s.statsSince = done;
+        if (done - s.statsSince >= std::chrono::seconds(5)) {
+            const double n = s.statsFrames;
+            const auto& t = s.stages;
+            char detail[160];
+            std::snprintf(detail, sizeof(detail),
+                " | pool reuse wait %.2f | overlay %.2f | HUD submit %.2f | end scene %.2f | swap queue %.2f",
+                t[0] / n, t[1] / n, t[2] / n, t[3] / n, t[4] / n);
+            WriteRenderReport("GXM Direct display (ms/frame)", s.statsFrames,
+                              t[1] + t[2] + t[3] + t[4], detail);
+            s.statsFrames = 0;
+            s.stages = {};
+        }
+    }
+#endif
+    return true;
+}
+}

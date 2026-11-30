@@ -13,6 +13,9 @@
 // which belong to any one menu instance.
 
 #include <array>
+#ifdef SK_VITA
+#include <chrono>
+#endif
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -466,7 +469,12 @@ public:
     void RequestGameStart(std::string zoneName);
     bool gameStartRequested() const { return m_GameStartRequested; }
     const std::string& requestedZone() const { return m_RequestedZone; }
-    void ClearGameStartRequest() { m_GameStartRequested = false; }
+    void ClearGameStartRequest() {
+        m_GameStartRequested = false;
+#ifdef SK_VITA
+        m_SaveLoadStartedAt = {};
+#endif
+    }
 
     // M26: mid-game zone transition -- a real script's own LoadLevel(name)
     // (LevelExecutable::method(), e.g. cheatmenu.s's real `Level.
@@ -482,7 +490,19 @@ public:
     void RequestZoneChange(std::string zoneName) {
         m_GameStartRequested = true;
         m_RequestedZone = std::move(zoneName);
+#ifdef SK_VITA
+        m_SaveLoadStartedAt = {};
+#endif
     }
+#ifdef SK_VITA
+    void RequestSavedGameZone(std::string zoneName, std::chrono::steady_clock::time_point startedAt) {
+        RequestZoneChange(std::move(zoneName));
+        m_SaveLoadStartedAt = startedAt;
+        m_SaveSlotRestoredAt = std::chrono::steady_clock::now();
+    }
+    auto saveLoadStartedAt() const { return m_SaveLoadStartedAt; }
+    auto saveSlotRestoredAt() const { return m_SaveSlotRestoredAt; }
+#endif
 
     // ---- M61: the scripted spawn override (`engine+0x14a20`) ----------
     //
@@ -659,6 +679,10 @@ private:
     bool m_CreditsActive = false;
     std::vector<std::string> m_CreditsLines;
     bool m_GameStartRequested = false;
+#ifdef SK_VITA
+    std::chrono::steady_clock::time_point m_SaveLoadStartedAt{};
+    std::chrono::steady_clock::time_point m_SaveSlotRestoredAt{};
+#endif
     std::string m_RequestedZone;
 };
 

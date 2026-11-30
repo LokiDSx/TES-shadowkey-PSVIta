@@ -1,4 +1,7 @@
 #include "platform/sdl/window.h"
+#ifdef SK_VITA_GXM_PROBE_CULL
+#include "platform/sdl/render_report.h"
+#endif
 
 #include <cstdio>
 #include <cstdint>
@@ -9,6 +12,9 @@
 #include "graphics/viewport.h"
 
 #include <SDL.h>
+#ifdef SK_VITA_GXM
+#include "platform/gxm/world.h"
+#endif
 
 // The SDL2 platform layer. See window.h for what this class is and why it
 // exists alongside platform/win32/window.cpp -- the interface is identical,
@@ -151,6 +157,11 @@ Window::Window(int clientWidth, int clientHeight, const std::wstring& title) {
     // SDL_main's wrapper (SDL_main.h would otherwise have renamed it, and
     // SDL would refuse to initialize before SDL_SetMainReady).
     SDL_SetMainReady();
+#ifdef SK_VITA
+    // Use the game's controller-driven name grid. The system IME can
+    // capture the Vita controls as soon as SDL starts text input.
+    SDL_SetHintWithPriority(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0", SDL_HINT_OVERRIDE);
+#endif
     // Nearest-neighbour only: the whole point of the presentation is that
     // 176x208 pixel art stays blocky when it is scaled up.
     SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "0");
@@ -207,6 +218,13 @@ Window::Window(int clientWidth, int clientHeight, const std::wstring& title) {
         return;
     }
 
+#ifdef SK_VITA_GXM
+    if (gxm::Init()) {
+        impl_->rendererName = "GXM";
+        return;
+    }
+    std::printf("GXM initialization failed; using SDL software scene path\n");
+#endif
     // Hardware (the Vita's GXM renderer), V-Sync on: the present is then
     // the frame wait, which is what the Frame Rate setting's V-Sync row
     // asks for and a harmless ceiling for every other row. Software is the
@@ -235,16 +253,17 @@ Window::Window(int clientWidth, int clientHeight, const std::wstring& title) {
         }
     }
 
-    // Character input. Without this SDL emits no SDL_TEXTINPUT, and the
-    // name-entry screen (and the multiplayer address line) would have
-    // nothing to read. The Vita has no keyboard of its own, but SDL's HID
-    // keyboard driver feeds this too, and a desktop build of the layer
-    // needs it either way.
+#ifndef SK_VITA
+    // Desktop SDL delivers typed names and addresses through SDL_TEXTINPUT.
     SDL_StartTextInput();
+#endif
 }
 
 Window::~Window() {
     if (impl_) {
+#ifdef SK_VITA_GXM
+        gxm::Shutdown();
+#endif
         if (impl_->frame) SDL_DestroyTexture(impl_->frame);
         if (impl_->renderer) SDL_DestroyRenderer(impl_->renderer);
         if (impl_->window) SDL_DestroyWindow(impl_->window);
@@ -366,6 +385,15 @@ void Window::RunMessageLoop(const IdleCallback& onIdle) {
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             switch (event.type) {
+#ifdef SK_VITA_GXM
+                case SDL_APP_WILLENTERBACKGROUND:
+                    impl_->foreground = false;
+                    if (impl_->focusLostCallback) impl_->focusLostCallback();
+                    break;
+                case SDL_APP_DIDENTERFOREGROUND:
+                    impl_->foreground = true;
+                    break;
+#endif
                 case SDL_QUIT:
                     impl_->closed = true;
                     break;
@@ -435,11 +463,19 @@ void Window::RunMessageLoop(const IdleCallback& onIdle) {
                                 impl_->mouseDx = impl_->mouseDy = 0;
                                 SDL_SetRelativeMouseMode(SDL_FALSE);
                             }
+#ifdef SK_VITA_GXM
+                            // Native GXM owns the display. Its SDL helper window
+                            // can lose keyboard focus while the game is active.
+                            if (gxm::Active()) break;
+#endif
                             impl_->foreground = false;
                             if (impl_->focusLostCallback) impl_->focusLostCallback();
                             break;
                         case SDL_WINDOWEVENT_FOCUS_GAINED:
                         case SDL_WINDOWEVENT_RESTORED:
+#ifdef SK_VITA_GXM
+                            if (gxm::Active()) break;
+#endif
                             impl_->foreground = true;
                             break;
                         case SDL_WINDOWEVENT_SIZE_CHANGED:
@@ -460,7 +496,13 @@ void Window::RunMessageLoop(const IdleCallback& onIdle) {
         // Same reason as Win32's 1ms message wait: the tick callback returns
         // immediately whenever the fixed 40ms tick is not due, so without a
         // short sleep the loop spins a core flat out between frames.
+#ifdef SK_VITA_GXM_PROBE_CULL
+        const auto delayStarted = RenderClock::now();
+#endif
         SDL_Delay(1);
+#ifdef SK_VITA_GXM_PROBE_CULL
+        MeasureFrameStage(FrameStage::LoopDelay, RenderClock::now() - delayStarted);
+#endif
     }
     shouldClose_ = true;
 }
@@ -472,7 +514,13 @@ bool Window::SetGpuRenderer(bool) {
     return false;
 }
 
-bool Window::GpuRendererActive() const { return false; }
+bool Window::GpuRendererActive() const {
+#ifdef SK_VITA_GXM
+    return gxm::Active();
+#else
+    return false;
+#endif
+}
 
 D3D11Renderer* Window::gpu() { return nullptr; }
 
@@ -481,9 +529,27 @@ const std::string& Window::gpuError() const {
     return kReason;
 }
 
-bool Window::PresentGpuScene(const Backbuffer&, const Backbuffer&) { return false; }
+bool Window::PresentGpuScene(const Backbuffer& layer, const Backbuffer& under) {
+#ifdef SK_VITA_GXM
+    return gxm::Present(layer, &under);
+#else
+    return false;
+#endif
+}
+
+#ifdef SK_VITA_GXM_FAST
+bool Window::PresentCoveredGpuScene(const Backbuffer& layer) {
+    return gxm::Present(layer, nullptr, true);
+}
+#endif
 
 void Window::Present(const Backbuffer& backbuffer) {
+#ifdef SK_VITA_GXM
+    if (gxm::Active()) {
+        gxm::Present(backbuffer, nullptr);
+        return;
+    }
+#endif
     if (!impl_->renderer || !impl_->window) return;
     const int srcW = backbuffer.width();
     const int srcH = backbuffer.height();

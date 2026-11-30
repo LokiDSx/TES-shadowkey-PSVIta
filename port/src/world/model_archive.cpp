@@ -71,6 +71,7 @@ const Model* ModelArchive::GetModel(int archiveIndex) {
     auto model = std::make_unique<Model>();
     if (!ParseModelResource(&huge_[e.offset], e.size, *model)) return nullptr;
 
+    model->archiveIndex = archiveIndex;
     cache_[static_cast<size_t>(archiveIndex)] = std::move(model);
     return cache_[static_cast<size_t>(archiveIndex)].get();
 }
