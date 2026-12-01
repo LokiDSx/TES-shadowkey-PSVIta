@@ -58,7 +58,10 @@ std::vector<PlacedEntity> SceneEntities(const Zone& zone, const EntityTypeTable&
     return entities;
 }
 
-enum class Trial { Indexed, ModelProjection, Vegetation, FastPack, FusedPack, CutoutUv };
+enum class Trial {
+    Indexed, ModelProjection, Vegetation, FastPack, FusedPack, CutoutUv,
+    WorkerReuse, StateCache, VisibilityScratch,
+};
 
 struct Run {
     size_t scene;
@@ -66,7 +69,21 @@ struct Run {
     bool treatment;
 };
 
-#ifdef SK_VITA_GXM_COMBINED_RENDER
+#if defined(SK_VITA_GXM_WORKER_STATE_AB)
+constexpr std::array<Run, 24> kRuns{{
+    {0, Trial::WorkerReuse, false}, {0, Trial::WorkerReuse, true},
+    {0, Trial::WorkerReuse, true}, {0, Trial::WorkerReuse, false},
+    {0, Trial::StateCache, false}, {0, Trial::StateCache, true},
+    {0, Trial::StateCache, true}, {0, Trial::StateCache, false},
+    {0, Trial::VisibilityScratch, false}, {0, Trial::VisibilityScratch, true},
+    {0, Trial::VisibilityScratch, true}, {0, Trial::VisibilityScratch, false},
+    {1, Trial::WorkerReuse, false}, {1, Trial::WorkerReuse, true},
+    {1, Trial::WorkerReuse, true}, {1, Trial::WorkerReuse, false},
+    {1, Trial::StateCache, false}, {1, Trial::StateCache, true},
+    {1, Trial::StateCache, true}, {1, Trial::StateCache, false},
+    {1, Trial::VisibilityScratch, false}, {1, Trial::VisibilityScratch, true},
+    {1, Trial::VisibilityScratch, true}, {1, Trial::VisibilityScratch, false},
+#elif defined(SK_VITA_GXM_COMBINED_RENDER)
 constexpr std::array<Run, 8> kRuns{{
     {0, Trial::FusedPack, false}, {0, Trial::FusedPack, true},
     {0, Trial::FusedPack, true}, {0, Trial::FusedPack, false},
@@ -113,6 +130,9 @@ const char* TrialName(Trial trial) {
         case Trial::FastPack: return "fast_pack";
         case Trial::FusedPack: return "fused_pack";
         case Trial::CutoutUv: return "cutout_uv";
+        case Trial::WorkerReuse: return "worker_reuse";
+        case Trial::StateCache: return "state_cache";
+        case Trial::VisibilityScratch: return "visibility_scratch";
     }
     return "";
 }
@@ -132,6 +152,11 @@ struct Sample {
     double frameMs, renderMs, drawMs, presentMs;
     GeometryStats geometry;
     FrameTiming timing;
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+    size_t workerCapacityGrowths, workerRetainedBytes;
+    StateCacheStats stateCache;
+    size_t visibilityCapacityGrowths, visibilityRetainedBytes;
+#endif
 };
 
 struct Workload {
@@ -192,6 +217,22 @@ void Report(std::ostream& out, const Scene& scene, size_t runIndex, std::vector<
     out << '\t' << preparation / n << '\t' << workload.halfCutoutBatches
         << '\t' << workload.halfCutoutUvBatches;
 #endif
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+    double workerGrowths = 0, workerBytes = 0, repeated = 0, avoided = 0;
+    double visibilityGrowths = 0, visibilityBytes = 0;
+    for (const auto& sample : samples) {
+        workerGrowths += sample.workerCapacityGrowths;
+        workerBytes += sample.workerRetainedBytes;
+        repeated += sample.stateCache.repeated;
+        avoided += sample.stateCache.avoided;
+        visibilityGrowths += sample.visibilityCapacityGrowths;
+        visibilityBytes += sample.visibilityRetainedBytes;
+    }
+    out << '\t' << samples[n - 1 - n / 100].frameMs
+        << '\t' << workerGrowths / n << '\t' << workerBytes / n
+        << '\t' << repeated / n << '\t' << avoided / n
+        << '\t' << visibilityGrowths / n << '\t' << visibilityBytes / n;
+#endif
     out << std::endl;
 }
 }
@@ -211,7 +252,10 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
         return 1;
     }
     out << "CONFIG\t460\t544\tMSAA2\t"
-#if defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_WORKER_STATE_AB)
+        << "schema=5\tcombined=1\tindexed=1\tmodel_projection_cache=1\tcutout_precision=mixed_fp16_fp32\t"
+           "fused_pack=1\tcutout_uv=1\t"
+#elif defined(SK_VITA_GXM_COMBINED_RENDER)
         << "schema=4\tcombined=1\tindexed=1\tmodel_projection_cache=1\tcutout_precision=mixed_fp16_fp32\t"
 #elif defined(SK_VITA_GXM_FUSED_FP16_AB)
         << "schema=4\tindexed=1\tmodel_projection_cache=1\tcutout_precision=mixed_fp16_fp32\t"
@@ -232,6 +276,11 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
 #endif
 #if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
            "\tgeometry_prepare_ms\thalf_cutout_batches\thalf_cutout_uv_batches"
+#endif
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+           "\tp99_ms\tworker_capacity_growths\tworker_retained_bytes"
+           "\tstate_calls_repeated\tstate_calls_avoided"
+           "\tvisibility_capacity_growths\tvisibility_retained_bytes"
 #endif
         << std::endl;
     out << std::fixed << std::setprecision(3);
@@ -260,6 +309,9 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
     size_t loadedScene = kScenes.size();
     bool sampling = false;
     auto start = Clock::time_point{};
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+    auto priorPresent = Clock::time_point{};
+#endif
     std::array<Workload, 2> references{};
     std::array<bool, 2> hasReference{};
     const char* error = nullptr;
@@ -291,7 +343,13 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
             }
             SetIndexedWorld(run.trial != Trial::Indexed || run.treatment);
             SetSkipVegetation(run.trial == Trial::Vegetation && run.treatment);
-#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_WORKER_STATE_AB)
+            renderer.reuseGpuWorkerFrames = run.trial == Trial::WorkerReuse && run.treatment;
+            renderer.reuseVisibilityScratch = run.trial == Trial::VisibilityScratch && run.treatment;
+            SetStateCache(run.trial == Trial::StateCache && run.treatment);
+            SetFusedVertexPack(true);
+            SetCutoutUv(true);
+#elif defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
 #if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
             SetFusedVertexPack(run.trial == Trial::FusedPack && run.treatment);
 #else
@@ -341,6 +399,9 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
             if (elapsed >= kWarm) {
                 sampling = true;
                 start = presented;
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+                priorPresent = presented;
+#endif
             }
             return;
         }
@@ -368,7 +429,11 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
             return;
         }
 #if defined(SK_VITA_GXM_FUSED_FP16_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+        const bool fusedPack = true;
+#else
         const bool fusedPack = run.trial == Trial::FusedPack && run.treatment;
+#endif
         if (fusedPack != (timing.geometryStageMs > 0)) {
             error = "geometry_prepare_inactive";
             window.Close();
@@ -377,7 +442,9 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
 #endif
         const size_t mode = run.treatment;
 #if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
-#ifdef SK_VITA_GXM_COMBINED_RENDER
+#if defined(SK_VITA_GXM_WORKER_STATE_AB)
+        const bool cutoutUv = true;
+#elif defined(SK_VITA_GXM_COMBINED_RENDER)
         const bool cutoutUv = run.treatment;
 #else
         const bool cutoutUv = run.trial == Trial::CutoutUv && run.treatment;
@@ -415,8 +482,17 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
                              a.indices == b.indices + 3 * a.vegetationTriangles;
             } else {
                 comparable = SameWorkload(a, b);
-                if (run.trial == Trial::FastPack || run.trial == Trial::CutoutUv)
+                if (run.trial == Trial::FastPack || run.trial == Trial::CutoutUv ||
+                    run.trial == Trial::WorkerReuse || run.trial == Trial::StateCache ||
+                    run.trial == Trial::VisibilityScratch)
                     comparable = comparable && SameStaging(a, b);
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+                comparable = comparable &&
+                    a.cutoutUvBatches == b.cutoutUvBatches &&
+                    a.cutoutUvTriangles == b.cutoutUvTriangles &&
+                    a.halfCutoutBatches == b.halfCutoutBatches &&
+                    a.halfCutoutUvBatches == b.halfCutoutUvBatches;
+#endif
             }
         }
         if (!SameWorkload(references[mode], workload) ||
@@ -434,8 +510,32 @@ int RunAutotest(const std::string& scriptRoot, const std::string& reportPath) {
             window.Close();
             return;
         }
-        samples.push_back({Ms(presented - begin), Ms(rendered - begin), Ms(drawn - drawStart),
-                           Ms(presented - drawn), geometry, timing});
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+        const auto cacheStats = LastStateCacheStats();
+        const bool cacheEnabled = run.trial == Trial::StateCache && run.treatment;
+        const auto workerBytes = renderer.retainedGpuWorkerBytes();
+        const auto visibilityBytes = renderer.retainedVisibilityBytes();
+        if ((cacheEnabled ? cacheStats.repeated != 0 : cacheStats.avoided != 0) ||
+            (renderer.reuseGpuWorkerFrames != (workerBytes > 0)) ||
+            (renderer.reuseVisibilityScratch != (visibilityBytes > 0))) {
+            error = "treatment_coverage";
+            window.Close();
+            return;
+        }
+#endif
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+        const double frameMs = Ms(presented - priorPresent);
+        priorPresent = presented;
+#else
+        const double frameMs = Ms(presented - begin);
+#endif
+        samples.push_back({frameMs, Ms(rendered - begin), Ms(drawn - drawStart),
+                           Ms(presented - drawn), geometry, timing,
+#ifdef SK_VITA_GXM_WORKER_STATE_AB
+                           renderer.lastGpuWorkerCapacityGrowths(), workerBytes, cacheStats,
+                           renderer.lastVisibilityCapacityGrowths(), visibilityBytes,
+#endif
+        });
         if (elapsed < kSample) return;
         Report(out, scene, runIndex, samples, elapsed, workload);
         start = {};

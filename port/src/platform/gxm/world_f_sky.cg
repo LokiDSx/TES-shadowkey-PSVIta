@@ -1,6 +1,13 @@
+#ifdef SK_VITA_GXM_SMOOTH_SKY
+#include "smooth_sky.cginc"
+#endif
+
 float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1,
             uniform sampler2D art : TEXUNIT0) : COLOR {
     float2 uv = uvw.xy / uvw.z;
+#ifdef SK_VITA_GXM_SMOOTH_SKY
+    if (mat.x > 2.0) return SampleSmoothSky(art, uv, mat.yz);
+#endif
     float2 coord = (frac(trunc(uv) / mat.yz) * mat.yz + 0.5) / mat.yz;
     return float4(tex2D(art, coord).rgb, 1.0);
 }

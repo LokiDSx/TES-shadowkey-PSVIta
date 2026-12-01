@@ -36,6 +36,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #ifdef SK_VITA
 #include <unordered_map>
 #endif
@@ -4001,7 +4002,9 @@ int main(int argc, char** argv) {
     // beside the executable.
     const std::string userDirectory = UserDirectory();
 #ifdef SK_VITA_RENDER_REPORT
-#if defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_OPTIMIZED)
+    sk::WriteRenderReport("Session started", 0, 0, " | GXM Optimized");
+#elif defined(SK_VITA_GXM_COMBINED_RENDER)
     sk::WriteRenderReport("Render report", 0, 0,
                           " | GXM gameplay A/B | indexed world, projection cache, probe culling, shared geometry and script index in both modes");
 #elif defined(SK_VITA_GXM_PROBE_CULL)
@@ -4048,8 +4051,10 @@ int main(int argc, char** argv) {
         "EnFrDeEsIt-26102004/system/apps/6r51";
 #endif
     const char* scriptRoot = argc > 1 ? argv[1] : defaultScriptRoot.c_str();
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
-#if defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_AUTOTEST) || (defined(SK_VITA_GXM_COMBINED_RENDER) && !defined(SK_VITA_GXM_WORKER_GAMEPLAY_AB) && !defined(SK_VITA_GXM_OPTIMIZED))
+#if defined(SK_VITA_GXM_WORKER_STATE_AB)
+    constexpr char autotestMarker[] = "/gxm-autotest-worker-state";
+#elif defined(SK_VITA_GXM_COMBINED_RENDER)
     constexpr char autotestMarker[] = "/gxm-autotest-combined-render";
 #elif defined(SK_VITA_GXM_FUSED_FP16_AB)
     constexpr char autotestMarker[] = "/gxm-autotest-fused-fp16";
@@ -4792,6 +4797,29 @@ int main(int argc, char** argv) {
     bool loadingScreenIsFirstZone = false;
     std::string loadingScreenZoneName;
     sk::ZoneRenderer zoneRenderer;
+#ifdef SK_VITA_GXM_OPTIMIZED
+    zoneRenderer.reuseGpuWorkerFrames =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-worker-reuse").good();
+#endif
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+    zoneRenderer.reuseGpuWorkerFrames =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-worker-reuse").good();
+    sk::WriteRenderReport("GXM gameplay worker frames", 0, 0,
+                          zoneRenderer.reuseGpuWorkerFrames ? " | B persistent" : " | A transient");
+    bool testWorkerReload = std::ifstream(
+        std::string(kVitaDataRoot) + "/gxm-test-load-game03").good() && std::ifstream(
+        std::string(kVitaDataRoot) + "/gxm-test-worker-reload").good();
+    bool testWorkerWindowComplete = false;
+    auto releaseGpuWorkerFrames = [&](const char* reason) {
+        const auto before = static_cast<unsigned>(zoneRenderer.retainedGpuWorkerBytes());
+        zoneRenderer.ReleaseGpuWorkerFrames();
+        char detail[144];
+        std::snprintf(detail, sizeof(detail), " | %s | bytes before %u | bytes after %u",
+                      reason, before, static_cast<unsigned>(zoneRenderer.retainedGpuWorkerBytes()));
+        sk::WriteRenderReport("GXM gameplay worker release", 0, 0, detail);
+        sk::RequestRenderReportFlush();
+    };
+#endif
     bool inGame = false;
     // Post-M11: real per-tick vertical physics (gravity/jump/ground-
     // and-ceiling clamp), see the tick loop below for the full writeup --
@@ -5180,6 +5208,49 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_GXM_FAST
     const bool fastGxmEnabled =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-fast").good();
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+#ifdef SK_VITA_GXM_OPTIMIZED
+    constexpr bool terrainAuditEnabled = false;
+    zoneRenderer.limitFoliageToTerrainRange =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-limit-foliage-range").good();
+#else
+    zoneRenderer.extendGpuTerrainRange =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-extend-terrain-range").good();
+    const bool terrainAuditEnabled =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-audit-terrain-range").good();
+    if (zoneRenderer.extendGpuTerrainRange)
+        sk::WriteRenderReport("GXM extended terrain range enabled", 0, 0, " | up to two extra ray steps");
+    zoneRenderer.limitFoliageToTerrainRange =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-limit-foliage-range").good();
+#endif
+    std::chrono::steady_clock::time_point nextTerrainAudit{};
+    if (zoneRenderer.limitFoliageToTerrainRange)
+        sk::WriteRenderReport("GXM foliage terrain range enabled", 0, 0, "");
+#ifdef SK_VITA_GXM_GROUND_RANGE
+    const bool groundRangeEnabled =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-ground-range").good();
+#ifdef SK_VITA_GXM_TWILITE_RANGE
+#ifdef SK_VITA_GXM_OPTIMIZED
+    const bool twiliteGroundRangeEnabled =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-twilite-ground-range").good();
+#else
+    const bool twiliteGroundRangeEnabled =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-twilite-ground-range").good();
+    const int testGame01Yaw =
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-test-game01-yaw13").good() ? 13 :
+        std::ifstream(std::string(kVitaDataRoot) + "/gxm-test-game01-yaw355").good() ? 355 : -1;
+    bool testGame01Loaded = false;
+#endif
+    std::chrono::steady_clock::time_point nextTwiliteReport{};
+#endif
+#ifndef SK_VITA_GXM_OPTIMIZED
+    zoneRenderer.useDirectionalTerrainRange =
+        groundRangeEnabled && std::ifstream(std::string(kVitaDataRoot) + "/gxm-directional-ground-range").good();
+#endif
+    sk::WriteRenderReport("GXM GhstPass ground model range", 0, 0, !groundRangeEnabled
+        ? " | disabled" : zoneRenderer.useDirectionalTerrainRange ? " | directional" : " | frame-wide");
+#endif
+#endif
 #ifdef SK_VITA_GXM_PROBE_CULL
 #ifdef SK_VITA_GXM_COMBINED_RENDER
     constexpr bool cullProbeModels = true;
@@ -5187,8 +5258,12 @@ int main(int argc, char** argv) {
     const bool cullProbeModels =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-probe-cull").good();
 #endif
+#ifdef SK_VITA_GXM_OPTIMIZED
+    constexpr bool verifyProbeModels = false;
+#else
     const bool verifyProbeModels =
         std::ifstream(std::string(kVitaDataRoot) + "/gxm-probe-verify").good();
+#endif
     sk::WriteRenderReport("GXM probe culling mode", 0, 0,
                           cullProbeModels ? " | optimized" : " | reference");
 #elif defined(SK_VITA_GXM_OPAQUE_MODELS)
@@ -5214,6 +5289,9 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
         double probeMs = 0.0;
         double probeTraversalMs = 0.0;
+#endif
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+        unsigned workerCapacityGrowths = 0;
 #endif
     } fastGxmWindow;
 #endif
@@ -5611,9 +5689,27 @@ int main(int argc, char** argv) {
     //      gameplay tick and reused in between.
     //   3. The present shows the card's scene, and over it every native
     //      pixel the 2D code changed -- scene_upscale.h's Compose rule.
-    auto drawGameplayFrameGpu = [&](const sk::Camera& camera,
+    auto drawGameplayFrameGpu = [&](const sk::Camera& gameplayCamera,
                                     const std::vector<sk::PlacedEntity>& entities,
                                     const std::vector<sk::SpriteBillboard>& billboards) {
+#ifdef SK_VITA_GXM_TWILITE_RANGE
+        constexpr std::string_view twiliteName = "twilite";
+        const auto& renderedZone = gameZone->name();
+        const bool inTwilite = std::equal(renderedZone.begin(), renderedZone.end(),
+            twiliteName.begin(), twiliteName.end(),
+            [](unsigned char ch, char expected) { return std::tolower(ch) == expected; });
+#ifdef SK_VITA_GXM_OPTIMIZED
+        const auto& camera = gameplayCamera;
+#else
+        sk::Camera camera = gameplayCamera;
+        if (testGame01Loaded && inTwilite)
+            camera.yaw = testGame01Yaw * 0.017453292519943295f;
+#endif
+        if (!inTwilite)
+            nextTwiliteReport = {};
+#else
+        const auto& camera = gameplayCamera;
+#endif
 #ifdef SK_VITA_GXM
         const auto gxmStart = std::chrono::steady_clock::now();
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
@@ -5644,6 +5740,20 @@ int main(int argc, char** argv) {
         }
 #endif
         zoneRenderer.fogPercent = pc.fogPercent();
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+        zoneRenderer.auditGpuTerrainRange = terrainAuditEnabled && gxmStart >= nextTerrainAudit;
+#ifdef SK_VITA_GXM_GROUND_RANGE
+        constexpr std::string_view ghstPass = "ghstpass";
+        const auto& zoneName = gameZone->name();
+        zoneRenderer.limitModelsToTerrainRange = groundRangeEnabled &&
+            std::equal(zoneName.begin(), zoneName.end(), ghstPass.begin(), ghstPass.end(),
+                       [](unsigned char ch, char expected) { return std::tolower(ch) == expected; });
+#ifdef SK_VITA_GXM_TWILITE_RANGE
+        if (inTwilite)
+            zoneRenderer.limitModelsToTerrainRange = twiliteGroundRangeEnabled;
+#endif
+#endif
+#endif
 #ifdef SK_VITA_GXM_SHARED_GEOMETRY
         sk::ZoneRenderer::FramePreparation preparation;
         auto* sharedGeometry = shareGxmGeometry && sceneW == 460 && sceneH == 544 &&
@@ -5819,6 +5929,51 @@ int main(int argc, char** argv) {
         if (coveredHud && presented) wideSceneValid = false;
         if (presented) {
             const auto presentDone = std::chrono::steady_clock::now();
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+#ifdef SK_VITA_GXM_TWILITE_RANGE
+            if (inTwilite && presentDone >= nextTwiliteReport) {
+                nextTwiliteReport = presentDone + std::chrono::seconds(5);
+                const char* mode = !zoneRenderer.limitModelsToTerrainRange ? "baseline" :
+                    zoneRenderer.useDirectionalTerrainRange ? "directional" : "frame-wide";
+                char detail[256];
+                std::snprintf(detail, sizeof(detail),
+                    " | zone %s | mode %s | camera %.2f %.2f tiles | yaw %.3f rad | world triangles %u",
+                    gameZone->name().c_str(), mode, camera.x / sk::kTileScale,
+                    camera.y / sk::kTileScale, camera.yaw, static_cast<unsigned>(gpuFrame.triangleCount()));
+                sk::WriteRenderReport("GXM Twilite model range", 0, 0, detail);
+            }
+#endif
+            if (zoneRenderer.auditGpuTerrainRange) {
+                nextTerrainAudit = presentDone + std::chrono::seconds(5);
+                const auto& distantModels = zoneRenderer.lastGpuDistantModels();
+                char detail[256];
+                std::snprintf(detail, sizeof(detail),
+                    " | zone %s | camera %.2f %.2f tiles | yaw %.3f rad | terrain %.2f tiles | emitted models %u | ground models skipped %u",
+                    gameZone->name().c_str(), camera.x / sk::kTileScale, camera.y / sk::kTileScale,
+                    camera.yaw, zoneRenderer.lastGpuTerrainRange() / sk::kTileScale,
+                    static_cast<unsigned>(distantModels.size()),
+                    static_cast<unsigned>(zoneRenderer.lastGpuGroundModelsCulled()));
+                sk::WriteRenderReport("GXM terrain range audit", 0, 0, detail);
+                for (const size_t index : zoneRenderer.lastGpuGroundModelsSkipped()) {
+                    const auto& entity = entities[index];
+                    std::snprintf(detail, sizeof(detail),
+                        " | archive %d | at %.2f %.2f tiles | object ID %d",
+                        entity.modelArchiveIndex, entity.x / sk::kTileScale,
+                        entity.y / sk::kTileScale, entity.objectId);
+                    sk::WriteRenderReport("GXM model skipped by ground range", 0, 0, detail);
+                }
+                for (const auto& distant : distantModels) {
+                    const auto& entity = entities[distant.entityIndex];
+                    const char* placement = entity.interpKey ? "interpolated" :
+                        (entity.objectId ? "object ID" : "no runtime ID");
+                    std::snprintf(detail, sizeof(detail),
+                        " | archive %d | %s | at %.2f %.2f tiles | object ID %d | emitted vertices %u",
+                        entity.modelArchiveIndex, placement, entity.x / sk::kTileScale,
+                        entity.y / sk::kTileScale, entity.objectId, distant.vertexCount);
+                    sk::WriteRenderReport("GXM model beyond terrain range", 0, 0, detail);
+                }
+            }
+#endif
             auto& windowStats = fastGxmWindow;
             if (windowStats.frames && gxmStart - windowStats.last >= std::chrono::seconds(2))
                 windowStats = {};
@@ -5837,6 +5992,10 @@ int main(int argc, char** argv) {
             ++windowStats.frames;
             windowStats.pickPasses += probesUpdated;
             windowStats.coveredFrames += coveredHud;
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+            windowStats.workerCapacityGrowths +=
+                static_cast<unsigned>(zoneRenderer.lastGpuWorkerCapacityGrowths());
+#endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
             windowStats.probeMs += probeMs;
             windowStats.probeTraversalMs += probeTraversalMs;
@@ -5851,6 +6010,23 @@ int main(int argc, char** argv) {
                     n / std::chrono::duration<double>(duration).count(), ms[0] / n, ms[1] / n,
                     ms[2] / n, ms[3] / n, ms[4] / n, windowStats.coveredFrames, windowStats.pickPasses);
                 sk::WriteRenderReport("GXM Fast stages (ms/frame)", windowStats.frames, frameMs, detail);
+#ifdef SK_VITA_GXM_COMBINED_RENDER
+                if (zoneRenderer.limitFoliageToTerrainRange) {
+                    std::snprintf(detail, sizeof(detail),
+                        " | terrain range %.1f tiles | distant foliage skipped %u",
+                        zoneRenderer.lastGpuTerrainRange() / sk::kTileScale,
+                        static_cast<unsigned>(zoneRenderer.lastGpuFoliageCulled()));
+                    sk::WriteRenderReport("GXM foliage range (last frame)", 0, 0, detail);
+                }
+#endif
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+                std::snprintf(detail, sizeof(detail),
+                    " | capacity growths %u | growths/frame %.3f | retained bytes %u",
+                    windowStats.workerCapacityGrowths, windowStats.workerCapacityGrowths / n,
+                    static_cast<unsigned>(zoneRenderer.retainedGpuWorkerBytes()));
+                sk::WriteRenderReport("GXM gameplay worker capacity", windowStats.frames, 0, detail);
+                testWorkerWindowComplete = true;
+#endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
                 std::snprintf(detail, sizeof(detail),
                     " | probes %.3f | layer %.3f | probe setup %.3f | probe traversal %.3f | probe passes %u",
@@ -7252,6 +7428,12 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_GXM_COMBINED_RENDER
             sk::gxm::ReleaseGeometryScratch();
 #endif
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+            releaseGpuWorkerFrames("return to menu");
+            fastGxmWindow = {};
+#elif defined(SK_VITA_GXM_OPTIMIZED)
+            zoneRenderer.ReleaseGpuWorkerFrames();
+#endif
             quitToMenuActive = true;
             quitToMenuTick = 0;
             stack.ClearQuitToMenuRequest();
@@ -7404,6 +7586,12 @@ int main(int argc, char** argv) {
             loadingScreenTick = 0;
             loadingScreenIsFirstZone = (gameZone == nullptr);
             loadingScreenZoneName = stack.requestedZone();
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+            releaseGpuWorkerFrames(loadingScreenZoneName.c_str());
+            fastGxmWindow = {};
+#elif defined(SK_VITA_GXM_OPTIMIZED)
+            zoneRenderer.ReleaseGpuWorkerFrames();
+#endif
 #ifdef SK_VITA_GXM_COMBINED_RENDER
             const auto scratchBefore = static_cast<unsigned>(sk::gxm::GeometryScratchBytes());
             sk::gxm::ReleaseGeometryScratch();
@@ -12029,6 +12217,7 @@ int main(int argc, char** argv) {
                                            static_cast<float>(shot.z), shot.modelIndex,
                                            sk_bindings::PortYawFromEngineYaw(shot.yaw)};
                     arrow.interpKey = kInterpArrowTag | shot.interpSerial;  // M119
+                    arrow.bypassGroundRange = true;
                     frameEntities.push_back(arrow);
                 }
                 // M79: the animated-sprite entities. Spell projectiles and
@@ -12539,7 +12728,17 @@ int main(int argc, char** argv) {
         return true;
     };
 
-#ifdef SK_VITA_GXM_COMBINED_RENDER
+#if defined(SK_VITA_GXM_COMBINED_RENDER) && !defined(SK_VITA_GXM_OPTIMIZED)
+#ifdef SK_VITA_GXM_TWILITE_RANGE
+    if (testGame01Yaw >= 0) {
+        const auto startedAt = FrameClock::now();
+        const auto level = stack.LoadGameFromSlot(1);
+        testGame01Loaded = !level.empty();
+        sk::WriteRenderReport("GXM test game01 startup", 0, 0,
+                              testGame01Loaded ? " | slot loaded" : " | slot unavailable");
+        if (testGame01Loaded) stack.RequestSavedGameZone(level, startedAt);
+    } else
+#endif
     if (std::ifstream(std::string(kVitaDataRoot) + "/gxm-test-load-game03")) {
         const auto startedAt = FrameClock::now();
         const auto level = stack.LoadGameFromSlot(3);
@@ -12551,6 +12750,16 @@ int main(int argc, char** argv) {
 
     window.RunMessageLoop([&]() {
         if (window.ShouldClose()) return;
+#ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
+        if (testWorkerReload && testWorkerWindowComplete) {
+            testWorkerReload = false;
+            const auto startedAt = FrameClock::now();
+            const auto level = stack.LoadGameFromSlot(3);
+            sk::WriteRenderReport("GXM test game03 reload", 0, 0,
+                                  level.empty() ? " | slot unavailable" : " | slot loaded");
+            if (!level.empty()) stack.RequestSavedGameZone(level, startedAt);
+        }
+#endif
         pollGamepad();
         // M125: the mouse is caught only while the last tick was free
         // movement -- any menu, map, conversation or popup lets it go.

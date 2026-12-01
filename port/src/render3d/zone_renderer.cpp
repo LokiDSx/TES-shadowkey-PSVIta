@@ -1,7 +1,5 @@
 #include "render3d/zone_renderer.h"
 
-#include "render3d/gpu_frame.h"
-
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -547,14 +545,17 @@ float FogScalar(float depthWorld, int fogPercent) {
 // rays multiplied so their spacing at the far end is unchanged, and both
 // tile caps grown with the area. Capped at 64 tiles (half a map), which is
 // what Off draws.
-Zone::VisibilityTier VisibilityTierForFog(int fogPercent, size_t& softCap, size_t& hardCap) {
+Zone::VisibilityTier VisibilityTierForFog(int fogPercent, bool extendRange,
+                                          size_t& softCap, size_t& hardCap) {
     Zone::VisibilityTier tier = Zone::TierFor(kDefaultZoomScale);
     softCap = Zone::kVisibleSoftCap;
     hardCap = Zone::kVisibleHardCap;
-    if (fogPercent >= 100) return tier;
     constexpr int kMaxSteps = 64;
     const int base = tier.maxSteps;
-    int steps = fogPercent <= 0 ? kMaxSteps : (base * 100 + fogPercent - 1) / fogPercent;
+    int steps = base;
+    if (fogPercent < 100)
+        steps = fogPercent <= 0 ? kMaxSteps : (base * 100 + fogPercent - 1) / fogPercent;
+    if (extendRange) steps += 2;
     steps = std::clamp(steps, base, kMaxSteps);
     if (steps == base) return tier;
     tier.rayCount = tier.rayCount * steps / base;
@@ -1954,11 +1955,21 @@ int ZoneRenderer::SceneLightBonus(int tx, int ty, uint32_t salt, bool* pinned) c
     return bonus;
 }
 
+void ZoneRenderer::ReleaseGpuWorkerFrames() const {
+    // BandPool::Run completes before RenderGpu returns.
+    std::vector<GpuFrame>().swap(m_GpuWorkerFrames);
+    m_GpuWorkerZone = nullptr;
+    m_GpuWorkerZoneSerial = 0;
+    m_RetainedGpuWorkerBytes = 0;
+}
+
 void ZoneRenderer::RenderGpu(GpuFrame& frame, int width, int height, const Zone& zone,
                               const Camera& camera, const std::vector<PlacedEntity>& entities,
                               ModelArchive* models,
                               const std::vector<SpriteBillboard>& billboards,
                               FramePreparation* preparation, bool cacheModelProjection) const {
+    m_GpuWorkerCapacityGrowths = 0;
+    m_VisibilityCapacityGrowths = 0;
     if (preparation) preparation->data_.reset();
     frame.Clear();
     frame.width = width;
@@ -2006,6 +2017,19 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // camera. (The colour is this port's own; `engine+0x630`'s value was
     // never traced.)
     const auto frameStart = std::chrono::steady_clock::now();  // M126: lastTimings()
+    const auto zoneSerial = zone.resourceSerial();
+    if (m_GpuWorkerZone && (!reuseGpuWorkerFrames || m_GpuWorkerZone != &zone ||
+                            m_GpuWorkerZoneSerial != zoneSerial)) {
+        ReleaseGpuWorkerFrames();
+    }
+    if (m_VisibilityZone && (!reuseVisibilityScratch || m_VisibilityZone != &zone ||
+                            m_VisibilityZoneSerial != zoneSerial)) {
+        m_RaycastScratch = Zone::VisibilityScratch{};
+        decltype(m_VisibleTiles)().swap(m_VisibleTiles);
+        decltype(m_VisibilityRing)().swap(m_VisibilityRing);
+        m_VisibilityZone = nullptr;
+        m_RetainedVisibilityBytes = 0;
+    }
     // M119: at the original 176x208 the frame is drawn in one pass on this
     // thread, exactly as it always was. A higher Resolution multiplies the
     // pixels by the square of its scale, so there the passes are recorded
@@ -2058,16 +2082,25 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // loop, and this pipeline is that loop -- so the two are called in the
     // same order and for the same reason. Replaces M6's fixed-radius
     // square scan, the last placeholder left in this pipeline.
-    std::vector<std::pair<int, int>> visibleTiles;
+    std::vector<std::pair<int, int>> localVisibleTiles;
+    auto& visibleTiles = reuseVisibilityScratch ? m_VisibleTiles : localVisibleTiles;
+    if (reuseVisibilityScratch) {
+        m_VisibilityZone = &zone;
+        m_VisibilityZoneSerial = zoneSerial;
+    }
+    const size_t visibleCapacity = visibleTiles.capacity();
+    m_VisibilityCapacityGrowths = 0;
     if (reuse) {
         visibleTiles = reuse->raycastTiles;
-    } else if (fogPercent >= 100) {
-        visibleTiles = zone.RaycastVisibleTiles(camera.x, camera.y, camera.yaw);
     } else {
-        size_t softCap = 0, hardCap = 0;  // M123
-        const Zone::VisibilityTier tier = VisibilityTierForFog(fogPercent, softCap, hardCap);
-        visibleTiles =
-            zone.RaycastVisibleTiles(camera.x, camera.y, camera.yaw, tier, softCap, hardCap);
+        size_t softCap = Zone::kVisibleSoftCap, hardCap = Zone::kVisibleHardCap;
+        const Zone::VisibilityTier tier = VisibilityTierForFog(
+            fogPercent, (gpuFrame || objectProbes) && extendGpuTerrainRange, softCap, hardCap);
+        Zone::VisibilityScratch localScratch;
+        auto& scratch = reuseVisibilityScratch ? m_RaycastScratch : localScratch;
+        zone.RaycastVisibleTiles(camera.x, camera.y, camera.yaw, tier, softCap, hardCap,
+                                 visibleTiles, scratch);
+        m_VisibilityCapacityGrowths = scratch.capacityGrowths;
     }
     if (record) record->raycastTiles = visibleTiles;
     // M139, a port addition: the tiles around the camera, whatever their
@@ -2146,7 +2179,11 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                                     kMaxRing);
 
         const int width = zone.width(), heightTiles = zone.height();
-        std::vector<uint8_t> have(static_cast<size_t>(width) * static_cast<size_t>(heightTiles), 0);
+        std::vector<uint8_t> localRing;
+        auto& have = reuseVisibilityScratch ? m_VisibilityRing : localRing;
+        const size_t ringCapacity = have.capacity();
+        have.assign(static_cast<size_t>(width) * static_cast<size_t>(heightTiles), 0);
+        m_VisibilityCapacityGrowths += static_cast<size_t>(have.capacity() > ringCapacity);
         auto index = [&](int tx, int ty) {
             return static_cast<size_t>(ty) * static_cast<size_t>(width) + static_cast<size_t>(tx);
         };
@@ -2196,14 +2233,30 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
 #endif
     // Aspect-dependent visibility may produce different ordered tile lists.
     const bool reuseFaces = reuse && visibleTiles == reuse->visibleTiles;
+    m_VisibilityCapacityGrowths += static_cast<size_t>(visibleTiles.capacity() > visibleCapacity);
     std::vector<Face> localFaces;
     if (record) {
-        record->visibleTiles = std::move(visibleTiles);
+        if (reuseVisibilityScratch) {
+            record->visibleTiles = visibleTiles;
+        } else {
+            record->visibleTiles = std::move(visibleTiles);
+        }
         record->faces = CollectFaces(zone, record->visibleTiles, camera.x, camera.y, camera.z);
         record->faceVertices.resize(record->faces.size());
         record->modelPositions.resize(entities.size());
     } else if (!reuseFaces) {
         localFaces = CollectFaces(zone, visibleTiles, camera.x, camera.y, camera.z);
+    }
+    if (reuseVisibilityScratch) {
+        constexpr size_t kMaxVisibilityBytes = 512 * 1024;
+        m_RetainedVisibilityBytes = m_RaycastScratch.capacityBytes() + m_VisibilityRing.capacity() +
+                                    m_VisibleTiles.capacity() * sizeof(m_VisibleTiles.front());
+        if (m_RetainedVisibilityBytes > kMaxVisibilityBytes) {
+            m_RaycastScratch = Zone::VisibilityScratch{};
+            decltype(m_VisibleTiles)().swap(m_VisibleTiles);
+            decltype(m_VisibilityRing)().swap(m_VisibilityRing);
+            m_RetainedVisibilityBytes = 0;
+        }
     }
     const auto& faces = record ? record->faces : (reuseFaces ? reuse->faces : localFaces);
 
@@ -2241,6 +2294,111 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     }
 
     const auto& entityModels = reuse ? reuse->entityModels : resolvedModels;
+
+    enum RangeStatus : uint8_t { WithinRange, SkipModel, AuditModel };
+    std::vector<RangeStatus> rangeStatus;
+    std::vector<uint32_t> auditedVertexCounts;
+    if (gpuFrame) {
+        m_GpuFoliageCulled = 0;
+        m_GpuGroundModelsCulled = 0;
+        m_GpuGroundModelsSkipped.clear();
+        m_GpuTerrainRange = 0.0f;
+        m_GpuDistantModels.clear();
+        const bool limitGround = limitModelsToTerrainRange &&
+            camX >= 0.0f && camY >= 0.0f && camX < zone.width() && camY < zone.height();
+        if ((limitGround || limitFoliageToTerrainRange || auditGpuTerrainRange) && !faces.empty()) {
+            // Project the whole terrain onto an octagon of axes. Each plane
+            // supports every submitted face, even terrain behind a ridge.
+            constexpr float diagonal = 0.70710678f;
+            constexpr std::array<std::array<float, 2>, 8> axes{{
+                {{1, 0}}, {{0, 1}}, {{-1, 0}}, {{0, -1}},
+                {{diagonal, diagonal}}, {{-diagonal, diagonal}},
+                {{-diagonal, -diagonal}}, {{diagonal, -diagonal}},
+            }};
+            std::array<float, axes.size()> supports{};
+            const bool directional = limitGround && useDirectionalTerrainRange;
+            float terrainRangeSq = 0.0f;
+            for (const Face& face : faces) {
+                for (const auto& corner : face.corners) {
+                    float x = corner.x * kTileScale;
+                    float y = corner.y * kTileScale;
+                    zone.ApplyCornerNudge(&x, &y);
+                    const float dx = x - camera.x;
+                    const float dy = y - camera.y;
+                    terrainRangeSq = std::max(terrainRangeSq, dx * dx + dy * dy);
+                    if (directional) {
+                        for (size_t j = 0; j < axes.size(); ++j) {
+                            const float projection = dx * axes[j][0] + dy * axes[j][1];
+                            supports[j] = std::max(supports[j], projection);
+                        }
+                    }
+                }
+            }
+            m_GpuTerrainRange = std::sqrt(terrainRangeSq);
+            if (auditGpuTerrainRange) auditedVertexCounts.resize(entityModels.size());
+            rangeStatus.resize(entityModels.size(), WithinRange);
+            for (size_t i = 0; i < entityModels.size(); ++i) {
+                const PlacedEntity& entity = entities[i];
+                const Model* model = entityModels[i];
+                if (!model) continue;
+                // Fern, foxglove, pine and Dark Forest scenery trees.
+                const bool sceneryFoliage = !entity.interpKey && !entity.objectId &&
+                    (model->archiveIndex == 0 || model->archiveIndex == 1 ||
+                     model->archiveIndex == 6 || model->archiveIndex == 136 ||
+                     model->archiveIndex == 137);
+                if (!limitGround && !auditGpuTerrainRange && !sceneryFoliage) continue;
+                const float dx = entity.x - camera.x;
+                const float dy = entity.y - camera.y;
+                const float distanceSq = dx * dx + dy * dy;
+                constexpr float nearRange = 24.0f * kTileScale;
+                const bool checkGround = limitGround && !entity.bypassGroundRange &&
+                    distanceSq > nearRange * nearRange;
+                if (!checkGround && !auditGpuTerrainRange && !sceneryFoliage) continue;
+                const float radius = std::sqrt(model->boundsRadiusSq) * std::fabs(entity.scale);
+                const float reach = m_GpuTerrainRange + radius;
+                // Spare nearby models and leave room for the raycast to drop
+                // terrain behind hills. The sphere includes scale and tilt.
+                constexpr float guard = 8.0f * kTileScale;
+                float groupRadius = radius;
+                if (checkGround && entity.interpKey) {
+                    // A weapon follows its adjacent body and shares the same
+                    // interpolation identity and transform.
+                    const size_t first = i ? i - 1 : i;
+                    const size_t last = std::min(i + 1, entityModels.size() - 1);
+                    for (size_t j = first; j <= last; ++j) {
+                        if (j != i && entity.interpKey == entities[j].interpKey && entityModels[j]) {
+                            const float otherRadius = std::sqrt(entityModels[j]->boundsRadiusSq) *
+                                std::fabs(entities[j].scale);
+                            groupRadius = std::max(groupRadius, otherRadius);
+                        }
+                    }
+                }
+                const float nearestLimit = nearRange + groupRadius;
+                if (checkGround && distanceSq > nearestLimit * nearestLimit) {
+                    const float guardedReach = m_GpuTerrainRange + guard + groupRadius;
+                    bool outside = distanceSq > guardedReach * guardedReach;
+                    for (size_t j = 0; directional && !outside && j < axes.size(); ++j) {
+                        const float projection = dx * axes[j][0] + dy * axes[j][1];
+                        outside = projection > supports[j] + guard + groupRadius;
+                    }
+                    if (outside) {
+                        rangeStatus[i] = SkipModel;
+                        ++m_GpuGroundModelsCulled;
+                        if (auditGpuTerrainRange) m_GpuGroundModelsSkipped.push_back(i);
+                        continue;
+                    }
+                }
+                if (distanceSq > reach * reach) {
+                    if (limitFoliageToTerrainRange && sceneryFoliage) {
+                        rangeStatus[i] = SkipModel;
+                        ++m_GpuFoliageCulled;
+                    } else if (auditGpuTerrainRange) {
+                        rangeStatus[i] = AuditModel;
+                    }
+                }
+            }
+        }
+    }
 
     auto* modelSpans = gpuFrame ? gpuFrame->modelSpans : nullptr;
     if (modelSpans) modelSpans->assign(entities.size(), {});
@@ -2400,6 +2558,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         // header comment for how model coordinates map onto the world.
         if (models) {
             for (size_t entityIndex = entityBegin; entityIndex < entityEnd; ++entityIndex) {
+                const RangeStatus range = rangeStatus.empty() ? WithinRange : rangeStatus[entityIndex];
+                if (range == SkipModel) continue;
                 const PlacedEntity& pe = entities[entityIndex];
                 const Model* model = entityModels[entityIndex];
                 if (!model) continue;
@@ -2451,7 +2611,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     (pe.skinIndex >= 0 && pe.skinIndex < model->skinCount) ? pe.skinIndex : 0;
                 const auto modelStart = modelSpans ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
-                const uint32_t first = modelSpans ? sink.gpuVertexCount() : 0;
+                const uint32_t first = (modelSpans || range == AuditModel) ? sink.gpuVertexCount() : 0;
                 SubmitModel(sink, zone, *model, skin, baseTileX,
                             baseTileY, baseZ, camX, camY, camZ, cosYaw, sinYaw, cosPitch, sinPitch, focalX, focalY,
                             pe.yaw, pe.scale, pe.frameIndex, /*asSkybox=*/false, pe.rotA, pe.rotB,
@@ -2460,6 +2620,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             pe.flashLevel, fogPercent, probeFrustum ? &*probeFrustum : nullptr,
                             record ? &record->modelPositions[entityIndex] : nullptr,
                             reuse ? &reuse->modelPositions[entityIndex] : nullptr);
+                if (range == AuditModel)
+                    auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {
                     const auto elapsed = std::chrono::steady_clock::now() - modelStart;
                     (*modelSpans)[entityIndex] = GpuModelSpan{
@@ -2515,10 +2677,22 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                                       std::max<size_t>(1, entities.size() / 8))
                    : 0;
         const size_t chunkCount = faceChunks + entityChunks + 1;
-        std::vector<GpuFrame> parts(chunkCount);
+        std::vector<GpuFrame> localParts;
+        auto& parts = reuseGpuWorkerFrames ? m_GpuWorkerFrames : localParts;
+        if (reuseGpuWorkerFrames && !m_GpuWorkerZone) {
+            m_GpuWorkerZone = &zone;
+            m_GpuWorkerZoneSerial = zoneSerial;
+        }
+        if (parts.size() < chunkCount) parts.resize(chunkCount);
+        // At most one surface chunk and two entity chunks per thread, plus the tail.
+        std::array<unsigned, BandPool::kMaxSharedThreads * 3 + 1> capacityGrowths;
         BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
             const size_t i = static_cast<size_t>(c);
-            TriangleSink sink(parts[i], targetWidth, targetHeight, cacheGpuModelProjection);
+            GpuFrame& part = parts[i];
+            part.Clear();
+            const size_t vertexCapacity = part.vertices.capacity();
+            const size_t batchCapacity = part.batches.capacity();
+            TriangleSink sink(part, targetWidth, targetHeight, cacheGpuModelProjection);
             if (i < faceChunks) {
                 submitAll(sink, faces.size() * i / faceChunks, faces.size() * (i + 1) / faceChunks,
                           0, 0, /*tail=*/false);
@@ -2529,12 +2703,17 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             } else {
                 submitAll(sink, 0, 0, 0, 0, /*tail=*/true);
             }
+            capacityGrowths[i] = static_cast<unsigned>(part.vertices.capacity() > vertexCapacity) +
+                                 static_cast<unsigned>(part.batches.capacity() > batchCapacity);
         });
         size_t total = 0;
-        for (const GpuFrame& part : parts) total += part.vertices.size();
+        for (size_t i = 0; i < chunkCount; ++i) {
+            total += parts[i].vertices.size();
+            m_GpuWorkerCapacityGrowths += capacityGrowths[i];
+        }
         gpuFrame->vertices.reserve(total);
         for (int pass = 0; pass < 2; ++pass) {
-            for (size_t i = 0; i < parts.size(); ++i) {
+            for (size_t i = 0; i < chunkCount; ++i) {
                 const GpuFrame& part = parts[i];
                 if (modelSpans && pass == 1 && i >= faceChunks && i < faceChunks + entityChunks) {
                     const size_t e = i - faceChunks;
@@ -2564,6 +2743,26 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     }
                 }
             }
+        }
+        if (reuseGpuWorkerFrames) {
+            // Retain storage only. Batches can reference zone or model assets.
+            constexpr size_t kMaxRetainedBytes = 4 * 1024 * 1024;
+            size_t remaining = kMaxRetainedBytes;
+            for (GpuFrame& part : parts) {
+                part.Clear();
+                const size_t bytes = part.vertices.capacity() * sizeof(GpuVertex) +
+                                     part.batches.capacity() * sizeof(GpuBatch);
+                if (bytes <= remaining) {
+                    remaining -= bytes;
+                } else {
+                    part = GpuFrame{};
+                }
+            }
+            m_RetainedGpuWorkerBytes = kMaxRetainedBytes - remaining;
+        }
+        for (size_t i = 0; i < auditedVertexCounts.size(); ++i) {
+            if (auditedVertexCounts[i])
+                m_GpuDistantModels.push_back(DistantGpuModel{i, auditedVertexCounts[i]});
         }
         m_Timings = Timings{msSince(frameStart), 0.0};
         return;

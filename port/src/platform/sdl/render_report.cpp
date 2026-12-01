@@ -17,7 +17,13 @@
 namespace sk {
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
 namespace {
-#if defined(SK_VITA_GXM_COMBINED_RENDER)
+#if defined(SK_VITA_GXM_WORKER_GAMEPLAY_AB)
+constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_worker_gameplay.log";
+#elif defined(SK_VITA_GXM_WORKER_STATE_AB)
+constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_worker_state.log";
+#elif defined(SK_VITA_GXM_OPTIMIZED)
+constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_optimized.log";
+#elif defined(SK_VITA_GXM_COMBINED_RENDER)
 constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_combined_render.log";
 #elif defined(SK_VITA_GXM_DRAW_ISOLATION)
 constexpr const char* kReportPath = "ux0:/data/shadowkey/shadowkey_gxm_hd_gpu_draw_isolation.log";

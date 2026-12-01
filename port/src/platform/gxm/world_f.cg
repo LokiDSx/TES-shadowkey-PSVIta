@@ -1,3 +1,10 @@
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+#include "smooth_haze.cginc"
+#endif
+#ifdef SK_VITA_GXM_SMOOTH_SKY
+#include "smooth_sky.cginc"
+#endif
+
 float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCOORD2,
             uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1,
             uniform sampler2D fog : TEXUNIT2) : COLOR {
@@ -10,6 +17,14 @@ float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCO
         float index = tex2D(art, (p + mat.yz + 0.5) / 2048.0).r;
         float rung = clamp(floor(shade.x / 256.0), 4.0, 63.0) + shade.z;
 #ifdef SK_VITA_GXM_COMBINED_LUT
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+        if (shade.y < 0.0) {
+            float paletteX = (floor(index * 255.0 + 0.5) + 0.5) / 256.0;
+            color = HazeSample(palette, paletteX, rung - 4.0, 64.0, 1024.0, HazeLevel(shade.y));
+            clip(color.a - 0.5);
+            return color;
+        }
+#endif
         float level = clamp(floor(shade.y / 4096.0), 0.0, 15.0);
         float paletteRow = level * 64.0 + rung - 4.0;
         color = tex2D(palette, float2((floor(index*255.0+0.5)+0.5)/256.0,(paletteRow+0.5)/1024.0));
@@ -19,6 +34,9 @@ float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCO
         color = tex2D(palette, float2((floor(index*255.0+0.5)+0.5)/256.0,(rung+0.5)/128.0));
 #endif
     } else if (mat.x < 2.5) {
+#ifdef SK_VITA_GXM_SMOOTH_SKY
+        if (mat.x > 2.0) return SampleSmoothSky(art, uv, mat.yz);
+#endif
         float2 coord = (frac(trunc(uv) / mat.yz) * mat.yz + 0.5) / mat.yz;
         color = tex2D(art, coord);
         if (mat.x > 1.5) return float4(color.rgb,1.0);
@@ -36,6 +54,9 @@ float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCO
         return tex2D(palette, float2((rgb.r+0.5)/256.0,(63.5+shade.w*64.0)/1024.0));
 #else
         return tex2D(palette, float2((rgb.r+0.5)/256.0,(80.5+shade.w)/128.0));
+#endif
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+    if (shade.y < 0.0) return ModelHaze(fog, rgb, shade.y);
 #endif
     float level = clamp(floor(shade.y / 4096.0),0.0,15.0);
     return tex2D(fog, float2((rgb.g*16.0+rgb.b+0.5)/256.0,(level*16.0+rgb.r+0.5)/256.0));

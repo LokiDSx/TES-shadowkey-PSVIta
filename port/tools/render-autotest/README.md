@@ -17,8 +17,40 @@ The TSV starts with a `#HEADER` schema for each row type. Each map reports its l
 
 `host_submit_model_sum_ms` adds host elapsed time around the model submission step on the renderer's worker threads. It includes work on models that emit zero triangles. Workers may overlap. Host wall time and model timing vary between runs. The other fields are reproducible for a given build and data set. These runs use authored placements and animation frame zero, without loading a save, running scripts or evolving doors, enemies, or spawned effects. Actual Vita GPU timing and texture upload costs require a device run.
 
+## Vita gameplay build
+
+Install `shadowkey-gxm-optimized.vpk` (SKVT00015) alongside the earlier
+test builds. It uses the existing data and saves under `ux0:/data/shadowkey/`
+and starts at the usual menu. From the repository root, with VitaSDK and the
+offline Cg compiler configured:
+
+```sh
+cmake -S port -B /tmp/shadowkey-gxm-optimized \
+  -DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake" \
+  -DCMAKE_BUILD_TYPE=Release -DSK_VITA_VARIANT=gxm-optimized \
+  -DSK_PSP2CGC="$PSP2CGC"
+cmake --build /tmp/shadowkey-gxm-optimized --target shadowkey-vpk -j 8
+cp /tmp/shadowkey-gxm-optimized/shadowkey port/shadowkey-gxm-optimized.vpk
+```
+
+The standard 11:13 gameplay scene is 460 x 544 with 2x MSAA. The profile uses
+point-sampled sky, smooth haze, indexed geometry, cached model projections,
+probe culling, shared geometry, indexed script lookup, fused staging, cutout
+UV shaders and persistent worker frames. Static foliage uses the terrain range
+limit. GhstPass and Twilite use the conservative frame-wide ground-model cutoff
+at the original terrain reach.
+
+Markers are optional. The previous autotest, scripted startup, terrain audit
+and range experiment markers are ignored. Empty files named
+`no-gxm-combined-render`, `no-gxm-worker-reuse`, `no-gxm-smooth-haze`,
+`no-gxm-limit-foliage-range`, `no-gxm-ground-range`, or
+`no-gxm-twilite-ground-range` in the data directory disable the corresponding
+feature at the next launch. Timing is written to `shadowkey_gxm_optimized.log`.
+
 ## Vita benchmarks
 
+- [Gameplay worker-frame reuse A/B](vita-worker-gameplay.md)
+- [Worker geometry, GXM state cache, and visibility scratch ABBA](vita-worker-state.md)
 - [Combined gameplay A/B](vita-combined.md)
 
 - [Early geometry packing and mixed FP16 foliage A/B](vita-fused-fp16-ab.md)

@@ -1020,7 +1020,19 @@ std::vector<std::pair<int, int>> Zone::RaycastVisibleTiles(float cameraWorldX, f
                                                             const VisibilityTier& tier,
                                                             size_t softCap, size_t hardCap) const {
     std::vector<std::pair<int, int>> visible;
-    if (width_ <= 0 || height_ <= 0) return visible;
+    VisibilityScratch scratch;
+    RaycastVisibleTiles(cameraWorldX, cameraWorldY, cameraYawRadians, tier, softCap, hardCap,
+                        visible, scratch);
+    return visible;
+}
+
+void Zone::RaycastVisibleTiles(float cameraWorldX, float cameraWorldY, float cameraYawRadians,
+                               const VisibilityTier& tier, size_t softCap, size_t hardCap,
+                               std::vector<std::pair<int, int>>& visible,
+                               VisibilityScratch& scratch) const {
+    visible.clear();
+    scratch.capacityGrowths = 0;
+    if (width_ <= 0 || height_ <= 0) return;
 
     const int rayCount = tier.rayCount;
     const int maxSteps = tier.maxSteps;
@@ -1053,12 +1065,10 @@ std::vector<std::pair<int, int>> Zone::RaycastVisibleTiles(float cameraWorldX, f
     const double startX = clampStart(cameraWorldX, width_);
     const double startY = clampStart(cameraWorldY, height_);
 
-    struct Ray {
-        double x = 0, y = 0, dx = 0, dy = 0;
-        int step = 0;
-        bool done = false;
-    };
-    std::vector<Ray> rays(static_cast<size_t>(rayCount));
+    using Ray = VisibilityScratch::Ray;
+    auto& rays = scratch.rays;
+    const size_t rayCapacity = rays.capacity();
+    rays.assign(static_cast<size_t>(rayCount), Ray{});
     for (int i = rayCount - 1; i >= 0; --i) {
         Ray& r = rays[static_cast<size_t>(i)];
         // The real code takes sin at `angle` for dx and cos (the table
@@ -1080,7 +1090,11 @@ std::vector<std::pair<int, int>> Zone::RaycastVisibleTiles(float cameraWorldX, f
     // A per-call stamp standing in for the real per-cell frame byte
     // (tile[6] against engine+0x478) -- same job, without mutating the
     // loaded zone.
-    std::vector<uint8_t> seen(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0);
+    auto& seen = scratch.seen;
+    const size_t seenCapacity = seen.capacity();
+    seen.assign(static_cast<size_t>(width_) * static_cast<size_t>(height_), 0);
+    scratch.capacityGrowths = static_cast<size_t>(rays.capacity() > rayCapacity) +
+                              static_cast<size_t>(seen.capacity() > seenCapacity);
 
     int active = rayCount;
     // The real outer loop runs while any ray is live and fewer than 0x19c
@@ -1137,7 +1151,6 @@ std::vector<std::pair<int, int>> Zone::RaycastVisibleTiles(float cameraWorldX, f
             }
         }
     }
-    return visible;
 }
 
 }  // namespace sk

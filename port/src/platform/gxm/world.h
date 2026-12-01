@@ -18,6 +18,14 @@ struct GeometryStats {
 void SetIndexedWorld(bool enabled);
 GeometryStats LastGeometryStats();
 #endif
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+struct StateCacheStats {
+    unsigned repeated = 0;  // Redundant GXM calls submitted in the baseline.
+    unsigned avoided = 0;   // Redundant GXM calls skipped with the cache enabled.
+};
+void SetStateCache(bool enabled);
+StateCacheStats LastStateCacheStats();
+#endif
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
 struct FrameTiming {
     double priorWaitMs = 0, worldArtMs = 0, vertexPackMs = 0;

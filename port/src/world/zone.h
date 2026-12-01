@@ -949,6 +949,27 @@ public:
     };
     static VisibilityTier TierFor(int zoomScale);
 
+    struct VisibilityScratch {
+        size_t capacityBytes() const {
+            return rays.capacity() * sizeof(Ray) + seen.capacity() * sizeof(uint8_t);
+        }
+        size_t capacityGrowths = 0;
+
+    private:
+        friend class Zone;
+        struct Ray {
+            double x = 0, y = 0, dx = 0, dy = 0;
+            int step = 0;
+            bool done = false;
+        };
+        std::vector<Ray> rays;
+        std::vector<uint8_t> seen;
+    };
+    void RaycastVisibleTiles(float cameraWorldX, float cameraWorldY, float cameraYawRadians,
+                             const VisibilityTier& tier, size_t softCap, size_t hardCap,
+                             std::vector<std::pair<int, int>>& visible,
+                             VisibilityScratch& scratch) const;
+
 private:
     int width_ = 0, height_ = 0;
     std::vector<ZmpCell> cells_;

@@ -24,6 +24,9 @@
 #include <map>
 #include <memory>
 #include <new>
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+#include <optional>
+#endif
 #include <type_traits>
 
 namespace sk::gxm {
@@ -82,14 +85,46 @@ bool SameVertex(const GpuVertex& a, const GpuVertex& b) {
 constexpr unsigned kPoolBytes = 4 * 1024 * 1024;
 #endif
 
+bool SmoothHazeEnabled() {
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+#ifdef SK_VITA_GXM_OPTIMIZED
+    static const bool enabled = !std::ifstream("ux0:/data/shadowkey/no-gxm-smooth-haze").good();
+#else
+    static const bool enabled = std::ifstream("ux0:/data/shadowkey/gxm-smooth-haze").good();
+#endif
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+float PackFog(float fog, bool smoothHaze) {
+    return smoothHaze ? -fog - 1.0f : fog;
+}
+
+bool SmoothSkyEnabled() {
+#ifdef SK_VITA_GXM_SMOOTH_SKY
+    static const bool enabled = std::ifstream("ux0:/data/shadowkey/gxm-smooth-sky").good();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
+float ModelMaterialKind(const GpuBatch& batch) {
+    if (batch.kind != GpuBatch::Kind::Sky) return 1.0f;
+    // Keep the smooth sky material in the generic shader's sky range.
+    return SmoothSkyEnabled() ? 2.25f : 2.0f;
+}
+
 Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) {
     const unsigned slot = v.params & 255;
     Vertex out{{2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
                {v.uOverW, v.vOverW, v.invW},
                {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
-               {v.light, v.fog, float((v.params>>8)&3), float(b.flashLevel)}};
+               {v.light, PackFog(v.fog, SmoothHazeEnabled()), float((v.params>>8)&3), float(b.flashLevel)}};
     if (b.model) {
-        out.material[0] = b.kind == GpuBatch::Kind::Sky ? 2 : 1;
+        out.material[0] = ModelMaterialKind(b);
         out.material[1] = float(b.model->width);
         out.material[2] = float(b.model->height);
     } else if (b.sprite) {
@@ -101,10 +136,10 @@ Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) 
 
 struct VertexPackBatch {
     explicit VertexPackBatch(const GpuBatch& batch)
-        : flash(float(batch.flashLevel)) {
+        : flash(float(batch.flashLevel)), smoothHaze(SmoothHazeEnabled()) {
         if (batch.model) {
             model = true;
-            kind = batch.kind == GpuBatch::Kind::Sky ? 2 : 1;
+            kind = ModelMaterialKind(batch);
             modelWidth = float(batch.model->width);
             modelHeight = float(batch.model->height);
         } else if (batch.sprite) {
@@ -121,11 +156,12 @@ struct VertexPackBatch {
                {kind, model ? modelWidth : float(slot%16*128),
                       model ? modelHeight : float(slot/16*128),
                       sprite ? blend : float(128-(v.params>>16))},
-               {v.light, v.fog, float((v.params>>8)&3), flash}};
+               {v.light, PackFog(v.fog, smoothHaze), float((v.params>>8)&3), flash}};
     }
 
     float kind = 0, modelWidth = 0, modelHeight = 0, blend = 0, flash;
     bool model = false, sprite = false;
+    bool smoothHaze;
 };
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
 struct GeometryStaging {
@@ -231,6 +267,10 @@ struct State {
     bool useIndexedWorld = false;
     GeometryStats geometryStats{};
     std::vector<IndexedDraw> indexedDraws;
+#endif
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+    bool useStateCache = false;
+    StateCacheStats stateCacheStats{};
 #endif
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
     enum class Pass { Clear, Sky, Surface, Cutout, Billboard, Count };
@@ -495,6 +535,14 @@ BatchArt Art(const GpuBatch& batch) {
 }
 
 bool Init() {
+#ifdef SK_VITA_GXM_SMOOTH_SKY
+    WriteRenderReport("GXM smooth sky", 0, 0,
+                      SmoothSkyEnabled() ? " | bilinear wrapped UV" : " | point sampled UV");
+#endif
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+    WriteRenderReport("GXM smooth haze", 0, 0,
+                      SmoothHazeEnabled() ? " | interpolated LUT" : " | stepped LUT");
+#endif
 #ifdef SK_VITA_GXM_DIRECT
     vita2d_init_advanced_with_msaa(kPoolBytes, worldMsaa);
 #else
@@ -651,7 +699,13 @@ bool Init() {
     WriteRenderReport("GXM combined surface LUT", 0, 0, " | 256x1024 | palette and fog");
 #endif
 #ifdef SK_VITA_GXM_COMBINED_RENDER
+#if defined(SK_VITA_GXM_OPTIMIZED)
+    const bool combinedRequested = !std::ifstream("ux0:/data/shadowkey/no-gxm-combined-render").good();
+#elif defined(SK_VITA_GXM_WORKER_GAMEPLAY_AB)
+    constexpr bool combinedRequested = true;
+#else
     const bool combinedRequested = std::ifstream("ux0:/data/shadowkey/gxm-combined-render").good();
+#endif
     const bool combinedReady = s.cutoutUv[0].fp && s.cutoutUv[1].fp;
     s.fuseVertexPack = s.useCutoutUv = combinedRequested && combinedReady;
     WriteRenderReport("GXM combined gameplay", 0, 0,
@@ -687,6 +741,14 @@ void SetIndexedWorld(bool enabled) {
 }
 GeometryStats LastGeometryStats() {
     return state ? state->geometryStats : GeometryStats{};
+}
+#endif
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+void SetStateCache(bool enabled) {
+    if (state) state->useStateCache = enabled;
+}
+StateCacheStats LastStateCacheStats() {
+    return state ? state->stateCacheStats : StateCacheStats{};
 }
 #endif
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
@@ -889,6 +951,9 @@ bool Draw(const GpuFrame& frame) {
     s.geometryStats = {};
     s.indexedDraws.clear();
 #endif
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+    s.stateCacheStats = {};
+#endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     s.drawReady = false;
 #endif
@@ -1072,10 +1137,51 @@ bool Draw(const GpuFrame& frame) {
     vita2d_start_drawing_advanced(s.scene.get(),0);
     auto* ctx=vita2d_get_context();
 #endif
-    sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
-    sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+    // These values belong to this world pass. libvita2d also uses this context.
+    std::optional<SceGxmDepthFunc> depthFunc;
+    std::optional<SceGxmDepthWriteMode> depthWrite;
+    const SceGxmTexture* fragmentTexture = nullptr;
+    const auto skipRepeated = [&](bool repeated) {
+        if (!repeated) return false;
+        if (s.useStateCache) {
+            ++s.stateCacheStats.avoided;
+            return true;
+        }
+        ++s.stateCacheStats.repeated;
+        return false;
+    };
+#endif
+    const auto setDepthFunc = [&](SceGxmDepthFunc func) {
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+        if (skipRepeated(depthFunc == func)) return;
+        depthFunc = func;
+#endif
+        sceGxmSetFrontDepthFunc(ctx, func);
+    };
+    const auto setDepthWrite = [&](SceGxmDepthWriteMode mode) {
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+        if (skipRepeated(depthWrite == mode)) return;
+        depthWrite = mode;
+#endif
+        sceGxmSetFrontDepthWriteEnable(ctx, mode);
+    };
+    const auto setFragmentTexture = [&](const SceGxmTexture* texture) {
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+        if (skipRepeated(fragmentTexture == texture)) return;
+        fragmentTexture = sceGxmSetFragmentTexture(ctx, 0, texture) >= 0 ? texture : nullptr;
+#else
+        sceGxmSetFragmentTexture(ctx, 0, texture);
+#endif
+    };
+    setDepthFunc(SCE_GXM_DEPTH_FUNC_ALWAYS);
+    setDepthWrite(SCE_GXM_DEPTH_WRITE_DISABLED);
 #ifndef SK_VITA_GXM_HD
     vita2d_clear_screen();
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+    depthFunc.reset();
+    depthWrite.reset();
+#endif
 #endif
 #ifdef SK_VITA_GXM_DIRECT
     const auto viewport = FitPreservingAspect(960, 544, frame.width, frame.height);
@@ -1102,14 +1208,14 @@ bool Draw(const GpuFrame& frame) {
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     // The clear shader branch has no texture read. Give Vita3K the same
     // RGBA first binding in both A/B modes for the shared generic shader.
-    sceGxmSetFragmentTexture(ctx,0,&s.palette->gxm_tex);
+    setFragmentTexture(&s.palette->gxm_tex);
 #else
-    sceGxmSetFragmentTexture(ctx,0,&s.atlas->gxm_tex);
+    setFragmentTexture(&s.atlas->gxm_tex);
 #endif
 #ifdef SK_VITA_GXM_DIRECT
     // The display target owns its depth surface. Clear our viewport to the
     // far depth explicitly before the world's reversed depth test.
-    sceGxmSetFrontDepthWriteEnable(ctx, SCE_GXM_DEPTH_WRITE_ENABLED);
+    setDepthWrite(SCE_GXM_DEPTH_WRITE_ENABLED);
 #endif
     sceGxmSetVertexStream(ctx, 0, clear);
     ok = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16,
@@ -1121,8 +1227,8 @@ bool Draw(const GpuFrame& frame) {
     for (size_t i=0; ok && i<frame.batches.size(); ++i) {
         const auto& b=frame.batches[i];
         bool sky=b.kind==GpuBatch::Kind::Sky;
-        sceGxmSetFrontDepthFunc(ctx,sky ? SCE_GXM_DEPTH_FUNC_ALWAYS : SCE_GXM_DEPTH_FUNC_GREATER);
-        sceGxmSetFrontDepthWriteEnable(ctx,sky ? SCE_GXM_DEPTH_WRITE_DISABLED : SCE_GXM_DEPTH_WRITE_ENABLED);
+        setDepthFunc(sky ? SCE_GXM_DEPTH_FUNC_ALWAYS : SCE_GXM_DEPTH_FUNC_GREATER);
+        setDepthWrite(sky ? SCE_GXM_DEPTH_WRITE_DISABLED : SCE_GXM_DEPTH_WRITE_ENABLED);
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
         const bool model = b.kind == GpuBatch::Kind::Model;
         // Flash rows 0..13, like the fog texture, always return alpha one.
@@ -1201,9 +1307,12 @@ bool Draw(const GpuFrame& frame) {
         if (fp != currentFp) {
             sceGxmSetFragmentProgram(ctx, fp);
             currentFp = fp;
+#ifdef SK_VITA_GXM_STATE_CACHE_AB
+            fragmentTexture = nullptr;
+#endif
         }
 #endif
-        sceGxmSetFragmentTexture(ctx,0,&art[i].texture->gxm_tex);
+        setFragmentTexture(&art[i].texture->gxm_tex);
         for (unsigned j=0; j<b.vertexCount && ok;) {
             const unsigned count = std::min(kDrawVertexLimit, b.vertexCount - j);
             const Vertex* stream = vertices + b.firstVertex + j;
@@ -1232,8 +1341,8 @@ bool Draw(const GpuFrame& frame) {
             j+=count;
         }
     }
-    sceGxmSetFrontDepthFunc(ctx,SCE_GXM_DEPTH_FUNC_ALWAYS);
-    sceGxmSetFrontDepthWriteEnable(ctx,SCE_GXM_DEPTH_WRITE_DISABLED);
+    setDepthFunc(SCE_GXM_DEPTH_FUNC_ALWAYS);
+    setDepthWrite(SCE_GXM_DEPTH_WRITE_DISABLED);
 #if defined(SK_VITA_GXM_DIRECT)
     if (!ok) {
         vita2d_end_drawing();

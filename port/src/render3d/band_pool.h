@@ -18,6 +18,8 @@ namespace sk {
 // drew sky sit idle.
 class BandPool {
 public:
+    static constexpr int kMaxSharedThreads = 16;
+
     explicit BandPool(int workers) {
         for (int i = 0; i < workers; ++i) threads_.emplace_back([this] { WorkerLoop(); });
     }
@@ -67,7 +69,7 @@ private:
     static int DefaultWorkers() {
         const unsigned hw = std::thread::hardware_concurrency();
         const int n = hw == 0 ? 4 : static_cast<int>(hw);
-        return std::max(0, std::min(n, 16) - 1);
+        return std::max(0, std::min(n, kMaxSharedThreads) - 1);
     }
 
     void Drain() {

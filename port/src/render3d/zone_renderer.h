@@ -200,6 +200,7 @@
 
 #include "graphics/backbuffer.h"
 #include "render3d/camera.h"
+#include "render3d/gpu_frame.h"
 #include "world/model_archive.h"
 #include "world/zone.h"
 
@@ -259,8 +260,8 @@ struct PlacedEntity {
     // next -- how a Frame Rate above the original pairs this tick's entry
     // with the last tick's to draw it in between (engine/frame_interpolation.h).
     // 0 means "never moves" (a static prop) and is drawn where it stands.
-    // Ignored by Render.
     uint64_t interpKey = 0;
+    bool bypassGroundRange = false;  // In-flight models, such as arrows.
 };
 
 // ---- M79: the sprite billboard, `FUN_1008b25c` + `FUN_1004f91c` ----
@@ -506,8 +507,6 @@ constexpr int kFlashGreenMin = 7, kFlashGreenMax = 0xc;
 // drawn both ways. It never changes a pixel; that comparison is the proof.
 void SetRasterSpanNarrowingForTest(bool enabled);
 
-struct GpuFrame;  // render3d/gpu_frame.h
-
 class ZoneRenderer {
 public:
     // Tile radius (in tiles) around the camera to scan for faces to
@@ -545,6 +544,33 @@ public:
 
     // Experimental Vita distance profile for Azra.
     bool cullDistantAzraModels = false;
+
+    // Experimental GXM scenery range, based on the frame's terrain extent.
+    bool extendGpuTerrainRange = false;
+    bool limitFoliageToTerrainRange = false;
+    bool limitModelsToTerrainRange = false;
+    bool useDirectionalTerrainRange = false;
+    bool auditGpuTerrainRange = false;
+    struct DistantGpuModel {
+        size_t entityIndex = 0;
+        uint32_t vertexCount = 0;
+    };
+    const std::vector<DistantGpuModel>& lastGpuDistantModels() const { return m_GpuDistantModels; }
+    size_t lastGpuFoliageCulled() const { return m_GpuFoliageCulled; }
+    size_t lastGpuGroundModelsCulled() const { return m_GpuGroundModelsCulled; }
+    const std::vector<size_t>& lastGpuGroundModelsSkipped() const { return m_GpuGroundModelsSkipped; }
+    float lastGpuTerrainRange() const { return m_GpuTerrainRange; }
+
+    // Keep GPU chunk allocations between frames for benchmark comparisons.
+    bool reuseGpuWorkerFrames = false;
+    // Number of chunk vectors whose capacity grew during the latest GPU frame.
+    void ReleaseGpuWorkerFrames() const;
+    size_t lastGpuWorkerCapacityGrowths() const { return m_GpuWorkerCapacityGrowths; }
+    size_t retainedGpuWorkerBytes() const { return m_RetainedGpuWorkerBytes; }
+    // Reuse temporary visibility storage while rerunning the same visibility and face traversal.
+    bool reuseVisibilityScratch = false;
+    size_t lastVisibilityCapacityGrowths() const { return m_VisibilityCapacityGrowths; }
+    size_t retainedVisibilityBytes() const { return m_RetainedVisibilityBytes; }
 
     // M126: where the last Render() spent its time, in milliseconds. `record`
     // is everything up to the rasterizer: the visibility raycast, the face
@@ -708,6 +734,23 @@ private:
     // Count hints only. Sinks and their asset references still die per frame.
     mutable size_t m_ReserveFaceChunks = 0;
     mutable std::vector<std::array<size_t, 4>> m_RecordingCounts;
+    mutable std::vector<GpuFrame> m_GpuWorkerFrames;
+    mutable const Zone* m_GpuWorkerZone = nullptr;
+    mutable unsigned long long m_GpuWorkerZoneSerial = 0;
+    mutable size_t m_GpuWorkerCapacityGrowths = 0;
+    mutable std::vector<DistantGpuModel> m_GpuDistantModels;
+    mutable size_t m_GpuFoliageCulled = 0;
+    mutable float m_GpuTerrainRange = 0.0f;
+    mutable size_t m_GpuGroundModelsCulled = 0;
+    mutable std::vector<size_t> m_GpuGroundModelsSkipped;
+    mutable size_t m_RetainedGpuWorkerBytes = 0;
+    mutable const Zone* m_VisibilityZone = nullptr;
+    mutable unsigned long long m_VisibilityZoneSerial = 0;
+    mutable Zone::VisibilityScratch m_RaycastScratch;
+    mutable std::vector<std::pair<int, int>> m_VisibleTiles;
+    mutable std::vector<uint8_t> m_VisibilityRing;
+    mutable size_t m_VisibilityCapacityGrowths = 0;
+    mutable size_t m_RetainedVisibilityBytes = 0;
 };
 
 }  // namespace sk

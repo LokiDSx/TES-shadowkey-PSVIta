@@ -1,3 +1,7 @@
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+#include "smooth_haze.cginc"
+#endif
+
 float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCOORD2,
             uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1) : COLOR {
     float2 uv = uvw.xy / uvw.z;
@@ -9,6 +13,14 @@ float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCO
     float index = tex2D(art, (p + mat.yz + 0.5) / 2048.0).r;
 #endif
     float rung = clamp(floor(shade.x / 256.0), 4.0, 63.0) + shade.z;
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+    if (shade.y < 0.0) {
+        float paletteX = index * (255.0 / 256.0) + 0.5 / 256.0;
+        float4 color = HazeSample(palette, paletteX, rung - 4.0, 64.0, 1024.0, HazeLevel(shade.y));
+        clip(color.a - 0.5);
+        return color;
+    }
+#endif
     float level = clamp(floor(shade.y / 4096.0), 0.0, 15.0);
     float paletteRow = level * 64.0 + rung - 4.0;
     // Point sampling the U8_R atlas returns an index normalized by 255.
