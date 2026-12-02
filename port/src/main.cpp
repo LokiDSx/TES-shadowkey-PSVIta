@@ -4499,7 +4499,13 @@ int main(int argc, char** argv) {
     // latched down forever -- see InputState::ReleaseAll.
     // M119: the pad lets go too. It is not read again until the window is
     // back in front, and a control still held then presses afresh.
+#ifdef SK_VITA_GXM
+    bool staticMenuPresented = false;
+#endif
     window.SetFocusLostCallback([&]() {
+#ifdef SK_VITA_GXM
+        staticMenuPresented = false;
+#endif
         keyHeld.fill(0);
         keySlot.fill(-1);
         padMapper.ReleaseAll([](sk::ButtonSlot, bool) {});
@@ -5278,6 +5284,12 @@ int main(int argc, char** argv) {
 #endif
     sk::WriteRenderReport("GXM shared geometry mode", 0, 0,
                           shareGxmGeometry ? " | enabled" : " | disabled");
+#ifdef SK_VITA_GXM_WIDE_TEST
+    const bool shareWideGeometry =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-wide-shared-geometry").good();
+    sk::WriteRenderReport("GXM wide shared geometry mode", 0, 0,
+                          shareWideGeometry ? " | enabled" : " | disabled");
+#endif
 #endif
     struct {
         std::chrono::steady_clock::time_point since{};
@@ -5286,6 +5298,11 @@ int main(int argc, char** argv) {
         unsigned frames = 0;
         unsigned pickPasses = 0;
         unsigned coveredFrames = 0;
+#ifdef SK_VITA_GXM_WIDE_TEST
+        unsigned sharedFrames = 0;
+        int sceneWidth = 0;
+        int sceneHeight = 0;
+#endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
         double probeMs = 0.0;
         double probeTraversalMs = 0.0;
@@ -5408,6 +5425,19 @@ int main(int argc, char** argv) {
     sk::Backbuffer menuWide;
     sk::Backbuffer menuBackdrop;  // a menu's MenuBackground sprite on its own
     sk::Backbuffer menuSoft;      // the softened frame, when there is none
+#ifdef SK_VITA_GXM
+    const bool staticMenuEnabled =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-menu-idle").good();
+    sk::Backbuffer lastStaticMenuPanel;
+    sk::Backbuffer lastStaticMenuBackdrop;
+    bool lastStaticMenuHasBackdrop = false;
+    int lastStaticMenuWidth = 0;
+    auto sameMenuPixels = [](const sk::Backbuffer& a, const sk::Backbuffer& b) {
+        return a.width() == b.width() && a.height() == b.height() &&
+               std::equal(a.Data(), a.Data() + static_cast<size_t>(a.width()) * a.height(),
+                          b.Data());
+    };
+#endif
     auto softenInto = [&](const sk::Backbuffer& src, sk::Backbuffer& dst) {
         // A separable box average, 17 wide: enough that 8-pixel lettering
         // becomes tone, cheap enough to run on every menu frame.
@@ -5444,7 +5474,11 @@ int main(int argc, char** argv) {
         return static_cast<uint16_t>((r << 11) | (g << 5) | b);
     };
     auto presentMenu = [&](const sk::Backbuffer& nativeIn, bool overGame,
-                           const sk::Backbuffer* backdrop = nullptr) {
+                           const sk::Backbuffer* backdrop = nullptr
+#ifdef SK_VITA_GXM
+                           , bool staticMenu = false, bool previousStaticMenu = false
+#endif
+                           ) {
         // M137: the main menu fades in after the boot sequence, the same
         // FUN_1004fc50 step every boot screen gets.
         const sk::Backbuffer* nativePtr = &nativeIn;
@@ -5456,8 +5490,36 @@ int main(int argc, char** argv) {
         }
         const sk::Backbuffer& native = *nativePtr;
         const int width = currentViewWidth();
+#ifdef SK_VITA_GXM
+        const bool cacheable = staticMenuEnabled && staticMenu && !overGame && window.IsForeground() &&
+                               sk::gxm::Active() && bootSequence.frameFade() == 0;
+        // The display keeps its last GXM frame. A pixel-identical menu needs
+        // neither the wide margin blur nor another upload and display swap.
+        if (!staticMenu) lastStaticMenuWidth = 0;
+        if (cacheable && previousStaticMenu && width == lastStaticMenuWidth &&
+            sameMenuPixels(native, lastStaticMenuPanel) &&
+            (backdrop != nullptr) == lastStaticMenuHasBackdrop &&
+            (!backdrop || sameMenuPixels(*backdrop, lastStaticMenuBackdrop))) {
+            staticMenuPresented = true;
+            return;
+        }
+        auto present = [&](const sk::Backbuffer& frame) {
+            if (!cacheable) {
+                window.Present(frame);
+                return;
+            }
+            if (!sk::gxm::Present(frame, nullptr)) return;
+            staticMenuPresented = true;
+            lastStaticMenuWidth = width;
+            lastStaticMenuPanel = native;
+            lastStaticMenuHasBackdrop = backdrop != nullptr;
+            if (backdrop) lastStaticMenuBackdrop = *backdrop;
+        };
+#else
+        auto present = [&](const sk::Backbuffer& frame) { window.Present(frame); };
+#endif
         if (width <= sk::Backbuffer::kWidth || native.width() != sk::Backbuffer::kWidth) {
-            window.Present(native);
+            present(native);
             return;
         }
         constexpr int kNear = 128, kFar = 64;  // of 256: beside the panel, at the edge
@@ -5499,7 +5561,7 @@ int main(int argc, char** argv) {
                                 level(d, width - rightStart));
             }
         }
-        window.Present(menuWide);
+        present(menuWide);
     };
     auto menuBackdropFor = [&](sk_bindings::MenuExecutable* menu) -> const sk::Backbuffer* {
         if (!menu || menu->backgroundId() < 0) return nullptr;
@@ -5756,7 +5818,14 @@ int main(int argc, char** argv) {
 #endif
 #ifdef SK_VITA_GXM_SHARED_GEOMETRY
         sk::ZoneRenderer::FramePreparation preparation;
-        auto* sharedGeometry = shareGxmGeometry && sceneW == 460 && sceneH == 544 &&
+        const bool originalTarget = sceneW == 460 && sceneH == 544;
+#ifdef SK_VITA_GXM_WIDE_TEST
+        // The probe pass projects shared camera-space data at its own size.
+        const bool shareSceneGeometry = sceneLayout.wide() ? shareWideGeometry : originalTarget;
+#else
+        const bool shareSceneGeometry = originalTarget;
+#endif
+        auto* sharedGeometry = shareGxmGeometry && shareSceneGeometry &&
             fastGxmEnabled && stack.player().hurtTimer() <= 0 &&
             (gpuUnderStale || gpuHud.width() != sceneLayout.width || gpuUnderValid)
             ? &preparation : nullptr;
@@ -5977,6 +6046,13 @@ int main(int argc, char** argv) {
             auto& windowStats = fastGxmWindow;
             if (windowStats.frames && gxmStart - windowStats.last >= std::chrono::seconds(2))
                 windowStats = {};
+#ifdef SK_VITA_GXM_WIDE_TEST
+            if (windowStats.sceneWidth != sceneW || windowStats.sceneHeight != sceneH)
+                windowStats = {};
+            windowStats.sceneWidth = sceneW;
+            windowStats.sceneHeight = sceneH;
+            windowStats.sharedFrames += probesUpdated && sharedGeometry;
+#endif
             if (!windowStats.frames) windowStats.since = gxmStart;
             windowStats.last = presentDone;
             const std::chrono::steady_clock::time_point points[] = {
@@ -6010,6 +6086,11 @@ int main(int argc, char** argv) {
                     n / std::chrono::duration<double>(duration).count(), ms[0] / n, ms[1] / n,
                     ms[2] / n, ms[3] / n, ms[4] / n, windowStats.coveredFrames, windowStats.pickPasses);
                 sk::WriteRenderReport("GXM Fast stages (ms/frame)", windowStats.frames, frameMs, detail);
+#ifdef SK_VITA_GXM_WIDE_TEST
+                std::snprintf(detail, sizeof(detail), " | scene %dx%d | shared frames %u | probes %u",
+                    sceneW, sceneH, windowStats.sharedFrames, windowStats.pickPasses);
+                sk::WriteRenderReport("GXM shared frames", windowStats.frames, 0, detail);
+#endif
 #ifdef SK_VITA_GXM_COMBINED_RENDER
                 if (zoneRenderer.limitFoliageToTerrainRange) {
                     std::snprintf(detail, sizeof(detail),
@@ -7161,6 +7242,10 @@ int main(int argc, char** argv) {
     };
 
     auto runTick = [&]() {
+#ifdef SK_VITA_GXM
+        const bool previousStaticMenu = staticMenuPresented;
+        staticMenuPresented = false;
+#endif
         gameMouseLookWanted = false;  // M125: set again below if this tick is free movement
         // M129: the multiplayer session's tick. While the other player has
         // a modal screen up, this game's frame does not run: the last one
@@ -12687,7 +12772,11 @@ int main(int argc, char** argv) {
         } else {
             backbuffer.Fill(kBackgroundColor);
         }
-        presentMenu(backbuffer, stack.gameActive(), menuBackdropFor(stack.currentMenu()));
+        presentMenu(backbuffer, stack.gameActive(), menuBackdropFor(stack.currentMenu())
+#ifdef SK_VITA_GXM
+                    , true, previousStaticMenu
+#endif
+        );
     };
 
     // M119: the controller, read every time round the loop rather than once
@@ -12743,6 +12832,16 @@ int main(int argc, char** argv) {
         const auto startedAt = FrameClock::now();
         const auto level = stack.LoadGameFromSlot(3);
         sk::WriteRenderReport("GXM test game03 startup", 0, 0,
+                              level.empty() ? " | slot unavailable" : " | slot loaded");
+        if (!level.empty()) stack.RequestSavedGameZone(level, startedAt);
+    }
+#endif
+
+#ifdef SK_VITA_GXM_WIDE_TEST
+    if (std::ifstream(std::string(kVitaDataRoot) + "/gxm-wide-test-load-game03")) {
+        const auto startedAt = FrameClock::now();
+        const auto level = stack.LoadGameFromSlot(3);
+        sk::WriteRenderReport("GXM wide test game03 startup", 0, 0,
                               level.empty() ? " | slot unavailable" : " | slot loaded");
         if (!level.empty()) stack.RequestSavedGameZone(level, startedAt);
     }
