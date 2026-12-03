@@ -401,6 +401,47 @@ Ghidra: the decompiler drops that call's second argument entirely
 (`InputState_ResolveBindingOffset(iVar5)`), and the value is only in the
 disassembly (`mov r1, #8` at `0x100305dc`).
 
+### Naming a pad control instead: the Vita build (SK_VITA)
+
+A Vita has no keypad, so every label above would name a key nobody can
+press. `engine/gamepad_map.h`'s `PadControlLabel(action)` spells the
+control each action actually comes out of on the pad -- `PadControlSlot`
+read backwards, one fixed control per action -- and three places call it
+under `#ifdef SK_VITA`:
+
+- `KeyNameForAction` (`simkin_bindings/action_text.cpp`), so every
+  `[KD_*]` substitution resolves to the button: 2995 reads
+  `"Press R to continue."`, 3014 `"d-pad up: Cycle Right"`, 3748 names L
+  and d-pad down. Unlike a slot label it deliberately does *not* follow a
+  rebind: a pad control presses whichever slot the action is bound to, so
+  the button that performs Use is Cross before and after Configure Keys
+  moves Use's slot.
+- the Configure Keys screen's "current definition" row
+  (`MenuExecutable::BuildKeyDefinition`), which would otherwise read the
+  slot label ("Key 5").
+- `StringTable::Load`, for the shipped prose that names a key with no
+  token to substitute -- 711/712 and 2157 (`"Press key 5 to use equipped
+  item."`, the dagger help) and 3786 (`"Use 'key 5' to exit"`, the quest
+  log's title). Every `key <slot>` mention is rewritten once at load to
+  the control that slot's *default* action comes out of; the scheme is
+  read out of `InputState::AssignDefaultBindings` rather than copied, and
+  the match is word-bounded, so `Shadowkey 1` and `skey1` are left alone.
+
+The names are ASCII on purpose: `Utf16LeToLatin1` folds everything past
+Latin-1 to `?`, so a PlayStation symbol glyph would not survive the
+string table in either language.
+
+**The d-pad's vertical half is the queue switch** (`PadControlSlot`, also
+`#ifdef SK_VITA`): in the 3D view `DpadUp`/`DpadDown` press the slots of
+Cycle Right/Cycle Left Queue (up = the right hand's), because a Vita has
+no button left for them -- L/R are the two hands, the face buttons are
+Use/Jump/Character/Menu, Select is the map -- and walking forward is the
+left stick's own job. The horizontal half keeps its N-Gage turn (the
+right stick turns too). Menus are unaffected: `main.cpp` clears `inGame`
+on every `OpenMenu`, so `gameplay` is false while a screen is up and the
+d-pad still reads the navigation slots; the Windows mapping is untouched
+(m119 asserts it).
+
 ## What's still open
 
 - The exact native-code identity of `ConfigKeysMenu`/`ConfigKeysDefault`
@@ -425,6 +466,12 @@ disassembly (`mov r1, #8` at `0x100305dc`).
   dialogue text (very likely, given SimKin dialogue scripts reference
   numeric-looking IDs in similar ranges elsewhere) — not surveyed broadly
   this pass, only the specific IDs needed for controls.
+- The Russian overlay reads as question marks: `game-rus`'s
+  `StringTable.eng` carries real Cyrillic (U+0400 block), which
+  `Utf16LeToLatin1` folds to `?`, and the game's own font draws the
+  Latin-1 block only. Not attempted here — it needs both halves (keep the
+  code points through the fold, and glyphs to draw them with). The
+  Vita key-name labels above are ASCII and survive in either language.
 
 ## Labels applied
 

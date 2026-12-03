@@ -15,6 +15,9 @@
 #include "assets/string_table.h"
 #include "assets/zone_display_names.h"
 #include "audio/audio_engine.h"
+#ifdef SK_VITA
+#include "engine/gamepad_map.h"
+#endif
 #include "engine/input_state.h"
 #include "engine/pc_settings.h"
 #include "simkin_bindings/action_text.h"
@@ -295,7 +298,19 @@ void MenuExecutable::BuildKeyDefinition(int action) {
             keyName = sk::InputState().bindingNameStringId(a);
         }
     }
+#ifdef SK_VITA
+    // The Vita build names the pad control that performs the action
+    // (gamepad_map.h) instead of the N-Gage slot label: this row is what a
+    // player reads as "what do I press", and on a pad the button is fixed
+    // even after a rebind, so the slot label ("Key 5") would name a key
+    // nobody has. The slot label stays the fallback for an action no
+    // control maps to.
+    const char* label = known ? sk::PadControlLabel(a) : nullptr;
+    MenuRow& key = label != nullptr ? AddNativeItem(-1, "") : AddNativeItem(keyName, "");
+    if (label != nullptr) key.literalText = label;
+#else
     MenuRow& key = AddNativeItem(keyName, "");
+#endif
     key.selectable = false;
     key.centered = true;
     AddNativeStatic(-1, kBlankLine);

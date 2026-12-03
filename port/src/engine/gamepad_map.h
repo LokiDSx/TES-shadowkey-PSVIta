@@ -73,8 +73,25 @@ inline std::optional<ButtonSlot> PadControlSlot(PadControl control, bool gamepla
         return static_cast<ButtonSlot>(slot);
     };
     switch (control) {
+        // SK_VITA: the d-pad's vertical half switches a hand's action queue
+        // in the 3D view (up = the right hand's, down = the left's). A Vita
+        // has no button left for it -- L/R are the two hands, the face
+        // buttons are Use/Jump/Character/Menu, Select is the map -- and
+        // walking forward/back is the left stick's own job, so up/down is
+        // the only free direction. The horizontal half keeps its N-Gage
+        // turn (the right stick turns too). Menus do not see any of this:
+        // main.cpp clears `inGame` on every OpenMenu, so `gameplay` is
+        // false while a screen is up and navigation still reads the d-pad
+        // slots. Windows keeps the old mapping -- m119 asserts it.
+#ifdef SK_VITA
+        case PadControl::DpadUp:
+            return gameplay ? bound(Action::CycleRightQueue) : ButtonSlot::Up;
+        case PadControl::DpadDown:
+            return gameplay ? bound(Action::CycleLeftQueue) : ButtonSlot::Down;
+#else
         case PadControl::DpadUp: return ButtonSlot::Up;
         case PadControl::DpadDown: return ButtonSlot::Down;
+#endif
         case PadControl::DpadLeft: return ButtonSlot::Left;
         case PadControl::DpadRight: return ButtonSlot::Right;
 
@@ -108,6 +125,48 @@ inline std::optional<ButtonSlot> PadControlSlot(PadControl control, bool gamepla
     }
     return std::nullopt;
 }
+
+// The physical control `action` comes out of, spelled for text that has to
+// name a button rather than a key: the hint strings' `[KD_*]` substitution
+// (simkin_bindings/action_text.cpp), the Configure Keys screen's "current
+// definition" row (simkin_bindings/menu_executable.cpp), and the prose
+// hints StringTable rewrites at load (assets/string_table.cpp). All three
+// call sites are `#ifdef SK_VITA` too -- the labels describe the Vita's
+// layout (including the d-pad queue switch above), which a PC pad does not
+// have, and a PC player reads the keyboard name anyway.
+//
+// This is `PadControlSlot` read backwards, and unlike the engine's slot
+// label ("Key 5") it deliberately does *not* follow a rebind: a pad
+// control presses whichever slot the action is bound to, so the button
+// that performs Use is Cross before and after the player moves Use's slot
+// in Customize Controls. nullptr for an action no control maps to.
+//
+// The names are ASCII on purpose -- the text renderer folds everything
+// past Latin-1 to '?', so a symbol glyph or a localized name would not
+// survive the string table in either language.
+#ifdef SK_VITA
+inline const char* PadControlLabel(Action action) {
+    switch (action) {
+        case Action::MoveForward: return "left stick up";
+        case Action::MoveBackward: return "left stick down";
+        case Action::TurnLeft: return "right stick left";
+        case Action::TurnRight: return "right stick right";
+        case Action::SideStepLeft: return "left stick left";
+        case Action::SideStepRight: return "left stick right";
+        case Action::LookUp: return "right stick up";
+        case Action::LookDown: return "right stick down";
+        case Action::Jump: return "Triangle";
+        case Action::Use: return "Cross";
+        case Action::UseRightAction: return "R";
+        case Action::UseLeftAction: return "L";
+        case Action::CycleRightQueue: return "d-pad up";
+        case Action::CycleLeftQueue: return "d-pad down";
+        case Action::MapToggle: return "Select";
+        case Action::CharacterManager: return "Square";
+        default: return nullptr;
+    }
+}
+#endif  // SK_VITA
 
 // Turns successive PadFrames into slot presses and releases.
 class GamepadMapper {

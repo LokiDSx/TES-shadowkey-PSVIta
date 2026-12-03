@@ -541,7 +541,8 @@ if(VITA)
         target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_INDEXED_WORLD)
       endif()
       set(vita_id SKVO00001)
-      set(vita_name "Shadowkey GXM HD Opaque")
+      # The shipping name shown under the LiveArea bubble (param.sfo TITLE).
+      set(vita_name "TES: Travels - Shadowkey")
       option(SK_VITA_PROBE_CULL "Package the GXM probe-culling comparison build" OFF)
       if(SK_VITA_PROBE_CULL OR SK_VITA_GXM_COMBINED_RENDER)
         target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_PROBE_CULL)
@@ -667,6 +668,20 @@ if(VITA)
       endif()
     endif()
   endif()
+  # LiveArea art lives in-tree (port/sce_sys/) so every Vita variant gets the
+  # same bubble: icon0 128x128, bg 840x500, startup 280x158, all 8-bit palette
+  # PNGs -- the sizes/depth the Vita's LiveArea expects and what other homebrew
+  # (e.g. manhunt) ships. `vita_files` already carries the GXM shader FILE
+  # pairs from cmake/vita_gxm.cmake; append the art the same way.
+  list(APPEND vita_files
+    FILE "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys/icon0.png" "sce_sys/icon0.png"
+    FILE "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys/livearea/contents/bg.png"
+         "sce_sys/livearea/contents/bg.png"
+    FILE "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys/livearea/contents/startup.png"
+         "sce_sys/livearea/contents/startup.png"
+    FILE "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys/livearea/contents/template.xml"
+         "sce_sys/livearea/contents/template.xml"
+  )
   vita_create_vpk(shadowkey ${vita_id} eboot
     ${vita_files}
     NAME "${vita_name}"

@@ -3,6 +3,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#ifdef SK_VITA
+#include <cctype>
+#include <map>
+
+#include "engine/gamepad_map.h"
+#endif
 
 namespace sk {
 
@@ -31,6 +37,83 @@ std::string Utf16LeToLatin1(const std::vector<uint16_t>& units) {
     }
     return out;
 }
+
+#ifdef SK_VITA
+// The N-Gage keypad key a default-bound slot is *named* by in the shipped
+// prose ("key 5", "key *"), or 0 for the four d-pad slots and the two
+// softkeys -- no string names those with a digit, and the d-pad/slot words
+// ("Up", "Left") are not keypad names in the first place.
+char SlotProseChar(sk::ButtonSlot slot) {
+    switch (slot) {
+        case sk::ButtonSlot::Key1: return '1';
+        case sk::ButtonSlot::Key2: return '2';
+        case sk::ButtonSlot::Key3: return '3';
+        case sk::ButtonSlot::Key4: return '4';
+        case sk::ButtonSlot::Key5: return '5';
+        case sk::ButtonSlot::Key6: return '6';
+        case sk::ButtonSlot::Key7: return '7';
+        case sk::ButtonSlot::Key8: return '8';
+        case sk::ButtonSlot::Key9: return '9';
+        case sk::ButtonSlot::Key0: return '0';
+        case sk::ButtonSlot::KeyStar: return '*';
+        case sk::ButtonSlot::KeyHash: return '#';
+        default: return 0;
+    }
+}
+
+// `key <slot>` -> the Vita control that performs the slot's default
+// action. Built once, out of the default binding table itself
+// (InputState::AssignDefaultBindings) rather than a second copy of it, so
+// the prose and the scheme cannot drift apart.
+const std::map<char, std::string>& VitaKeyProseLabels() {
+    static const std::map<char, std::string> labels = [] {
+        std::map<char, std::string> out;
+        const sk::InputState defaults;
+        for (int i = 0; i < static_cast<int>(sk::Action::kCount); ++i) {
+            const sk::Action action = static_cast<sk::Action>(i);
+            const char key = SlotProseChar(static_cast<sk::ButtonSlot>(defaults.binding(action)));
+            if (key == 0) continue;
+            if (const char* label = sk::PadControlLabel(action)) out.emplace(key, label);
+        }
+        return out;
+    }();
+    return labels;
+}
+
+// Rewrites every `key <slot>` mention in `text` to that slot's control:
+// "Press key 5 to use equipped item." -> "Press R to use equipped item."
+// The match starts on a word boundary, so item and quest names built from
+// the same letters ("skey1", "Shadowkey 1") are left alone; the gap
+// between the word and the key is optional, so "key5" goes too.
+void RewriteVitaKeyProse(std::string* text) {
+    const std::map<char, std::string>& labels = VitaKeyProseLabels();
+    const std::string& in = *text;
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size();) {
+        const bool wordStart =
+            i == 0 || std::isalpha(static_cast<unsigned char>(in[i - 1])) == 0;
+        if (wordStart && i + 3 <= in.size() &&
+            std::tolower(static_cast<unsigned char>(in[i])) == 'k' &&
+            std::tolower(static_cast<unsigned char>(in[i + 1])) == 'e' &&
+            std::tolower(static_cast<unsigned char>(in[i + 2])) == 'y') {
+            size_t j = i + 3;
+            while (j < in.size() && (in[j] == ' ' || in[j] == '\t')) ++j;
+            if (j < in.size()) {
+                const auto found = labels.find(in[j]);
+                if (found != labels.end()) {
+                    out += found->second;
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out += in[i];
+        ++i;
+    }
+    *text = std::move(out);
+}
+#endif  // SK_VITA
 
 }  // namespace
 
@@ -66,7 +149,21 @@ bool StringTable::Load(const std::string& path) {
                 return false;
             }
         }
-        entries_.push_back(Utf16LeToLatin1(units));
+        std::string entry = Utf16LeToLatin1(units);
+#ifdef SK_VITA
+        // The shipped prose that names a keypad key outright -- "Press key
+        // 5 to use equipped item." (2157, the dagger help), "Use 'key 5'
+        // to exit" (3786, the quest log's title) -- carries no [KD_*]
+        // token, so ParseActionText never sees it, and a Vita has no
+        // keypad for it to name. Rewritten here, once, to the pad control
+        // that key's default action comes out of; Get() stays a plain
+        // lookup. The Russian overlay's own key phrasing does not survive
+        // Utf16LeToLatin1 (its Cyrillic folds to '?') -- that folding is a
+        // pre-existing gap of its own -- but its untranslated English
+        // hints (2157 and friends) are rewritten like any other.
+        RewriteVitaKeyProse(&entry);
+#endif
+        entries_.push_back(std::move(entry));
     }
     return true;
 }

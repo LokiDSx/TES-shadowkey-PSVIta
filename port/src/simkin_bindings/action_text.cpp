@@ -3,6 +3,9 @@
 #include <cstddef>
 
 #include "assets/string_table.h"
+#ifdef SK_VITA
+#include "engine/gamepad_map.h"
+#endif
 #include "engine/input_state.h"
 
 namespace sk_bindings {
@@ -39,6 +42,17 @@ constexpr KeyToken kKeyTokens[] = {
 // token was written against in the first place.
 std::string KeyNameForAction(int action, const sk::InputState* input,
                              const sk::StringTable* strings) {
+#ifdef SK_VITA
+    // On a Vita there is no keyboard for these strings to name: the pad
+    // presses one fixed control per action (gamepad_map.h), so the hint
+    // says "Cross"/"R"/"d-pad up" instead of the slot's "Key 3". It does
+    // not follow a rebind -- the button that performs Use stays Cross no
+    // matter which slot Customize Controls put Use on -- which is exactly
+    // what a reader of the hint needs to know.
+    if (const char* label = sk::PadControlLabel(static_cast<sk::Action>(action))) {
+        return label;
+    }
+#endif
     if (!strings) return std::string();
     static const sk::InputState kDefaults;  // InitDefaultBindings() in its ctor
     const sk::InputState& state = input ? *input : kDefaults;
