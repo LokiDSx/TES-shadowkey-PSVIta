@@ -322,6 +322,12 @@ const char* const* GlyphRows(char c) {
     // О=O, Р=P, С=C, Т=T, У=Y, Х=X) reuse those arts rather than
     // duplicating them, and both cases draw the uppercase art exactly as
     // a-z does in the switch below.
+    // Orientation follows the reference letterforms, checked against a
+    // rendered font: Ъ/Ь both put the stem on the LEFT with the bowl
+    // hanging to its right (Ъ additionally flags left along the top),
+    // and Ы is that same b-shape plus a bare stem at the right edge.
+    // All three arts were once mirrored horizontally -- stem on the
+    // right, bowl on the left -- and read backwards.
     static const char* const kCyrBe[7] = {"####.", "#....", "#....", "####.",
                                            "#...#", "#...#", "####."};  // Б
     static const char* const kCyrGe[7] = {"#####", "#....", "#....", "#....",
@@ -350,12 +356,12 @@ const char* const* GlyphRows(char c) {
                                             "#.#.#", "#.#.#", "#####"};  // Ш
     static const char* const kCyrShcha[7] = {"#.#.#", "#.#.#", "#.#.#", "#.#.#",
                                               "#.#.#", "#####", "...##"};  // Щ
-    static const char* const kCyrHard[7] = {"#####", "....#", "....#", ".####",
-                                             "#...#", "#...#", ".####"};  // Ъ
-    static const char* const kCyrYery[7] = {"..#.#", "..#.#", "..#.#", ".##.#",
-                                             "#.#.#", "#.#.#", ".##.#"};  // Ы
-    static const char* const kCyrSoft[7] = {"....#", "....#", "....#", ".####",
-                                             "#...#", "#...#", ".####"};  // Ь
+    static const char* const kCyrHard[7] = {"##...", ".#...", ".#...", ".####",
+                                             ".#..#", ".#..#", ".####"};  // Ъ
+    static const char* const kCyrYery[7] = {"#...#", "#...#", "#...#", "##..#",
+                                             "#.#.#", "#.#.#", "##..#"};  // Ы
+    static const char* const kCyrSoft[7] = {"#....", "#....", "#....", "####.",
+                                             "#...#", "#...#", "####."};  // Ь
     static const char* const kCyrE[7] = {".###.", "#...#", "....#", ".####",
                                           "....#", "#...#", ".###."};  // Э
     static const char* const kCyrYu[7] = {"#.###", "#.#.#", "#.#.#", "###.#",
