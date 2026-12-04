@@ -748,27 +748,43 @@ bool MenuExecutable::NavigateDirectional(int dx, int dy) {
 // the port settings page is built from the screen's own strings.
 constexpr int kPortPageSpacerTextId = 714;
 constexpr int kPortPageBackTextId = 4078;
+// The language page's Back row: portRole 1..3 belong to the port settings
+// page, so this one starts at 4. Its language rows are marked by langIndex
+// instead (menu_executable.h), and 6 is language.h's display-only Russian.
+constexpr int kLanguageBackRole = 4;
+constexpr int kLanguageChoiceLast = 6;
+
+namespace {
+
+// options.s's screen name, which is what decides whether the port's own
+// rows belong on it (both the link into Port Settings and the language
+// page hang off that one screen).
+bool IsOptionsScript(const std::string& scriptName) {
+#ifdef _WIN32
+    return _stricmp(scriptName.c_str(), "Options") == 0;
+#else
+    return strcasecmp(scriptName.c_str(), "Options") == 0;
+#endif
+}
+
+}  // namespace
 
 void MenuExecutable::EnsurePcSettingRows() {
     sk::PcSettingsControl* pc = m_Stack.pcSettings();
     if (!pc) return;
     // The screen mainmenu.s creates as `CreateMenu("Options")` -- the one
     // both the front end and the in-game menu open with `MenuOptions`.
-    if (
-#ifdef _WIN32
-        _stricmp(m_ScriptName.c_str(), "Options") != 0
-#else
-        strcasecmp(m_ScriptName.c_str(), "Options") != 0
-#endif
-    )
-        return;
+    if (!IsOptionsScript(m_ScriptName)) return;
     const int language = m_Stack.language();
 
     // M133: the PC rows live on their own page now (see portSettingsOpen()).
     // M119-M129 put them on Options itself -- first in options.s's spacer
     // rows, then, as the list grew to six, appended under Mute -- and the
     // screen ran off the bottom of the parchment into the Back caption.
-    if (m_PortPageOpen) {
+    // Either page parks the script's rows, so neither may have the link
+    // added into the list that is currently up: on the language page it
+    // would convert one of that page's spacers into a Port Settings row.
+    if (m_PortPageOpen || m_LangPageOpen) {
         for (MenuRow& row : m_Rows) {
             if (row.pcSetting > 0) row.literalText = pc->RowText(row.pcSetting - 1, language);
             if (row.portRole == 3) row.literalText = pc->PageTitle(language);
@@ -863,6 +879,99 @@ void MenuExecutable::ClosePortSettings() {
     for (size_t i = 0; i < m_Rows.size(); ++i) {
         if (m_Rows[i].portRole == 1) m_SelectedItem = static_cast<int>(i) + 1;
     }
+}
+
+// ---- The language page ----
+
+int MenuExecutable::CurrentLanguageChoice() const {
+    // Russian is the tree, not an index: inside game-rus its stringtable.eng
+    // is the Russian text and m_Language is 0 like any other boot. The row
+    // still has to read as Russian, which is language.h's display-only 6.
+    if (m_Stack.UsingRussianTree() && m_Stack.language() == 0) return kLanguageChoiceLast;
+    // Otherwise straight from m_Language, out-of-range values and all:
+    // the display switches' own defaults are what answer for those, which
+    // is why a test's SetLanguage(9) still reads a prefixless "English".
+    return m_Stack.language();
+}
+
+void MenuExecutable::BuildLanguageRows() {
+    const int current = CurrentLanguageChoice();
+    m_Rows.clear();
+    auto addRow = [&](RowKind kind, bool selectable) -> MenuRow& {
+        MenuRow row;
+        row.kind = kind;
+        row.selectable = selectable;
+        row.centered = true;
+        m_Rows.push_back(std::move(row));
+        return m_Rows.back();
+    };
+    // The page in options.s's own vocabulary, the way the port settings
+    // page is: a centred heading, a one-space spacer, the rows, a spacer,
+    // Back. The heading is GetLanguageStr's own string, so it reads the
+    // same everywhere.
+    MenuRow& title = addRow(RowKind::StaticItem, false);
+    title.literalText = LanguageDisplayString(current);
+    addRow(RowKind::StaticItem, false).textId = kPortPageSpacerTextId;
+    int selected = 3;  // title, spacer, then the first language row
+    for (int choice = 0; choice <= kLanguageChoiceLast; ++choice) {
+        // A tree that is not installed cannot be switched to, so its row
+        // is not offered; the tree this run booted from always is.
+        if (choice == 0 && m_Stack.UsingRussianTree() && m_Stack.englishTree().empty()) continue;
+        if (choice == kLanguageChoiceLast && !m_Stack.UsingRussianTree() &&
+            m_Stack.russianTree().empty())
+            continue;
+        MenuRow& row = addRow(RowKind::MenuItem, true);
+        row.literalText = LanguageName(choice);
+        row.langIndex = choice + 1;
+        if (choice == current) selected = static_cast<int>(m_Rows.size());
+    }
+    addRow(RowKind::StaticItem, false).textId = kPortPageSpacerTextId;
+    MenuRow& back = addRow(RowKind::MenuItem, true);
+    back.textId = kPortPageBackTextId;  // the softkey caption's own "Back"
+    back.portRole = kLanguageBackRole;
+    m_SelectedItem = selected;
+}
+
+void MenuExecutable::ApplyLanguageChoice(int choice) {
+    if (choice == kLanguageChoiceLast) {
+        // Russian: the other tree when this run is not in it, otherwise
+        // just this tree's own table -- game-rus's stringtable.eng is the
+        // Russian text, so SetLanguage(0) is the whole answer there.
+        if (!m_Stack.UsingRussianTree() && !m_Stack.russianTree().empty()) {
+            m_Stack.UseLanguageTree(m_Stack.russianTree());
+        } else {
+            m_Stack.SetLanguage(0);
+        }
+    } else if (choice == 0 && m_Stack.UsingRussianTree()) {
+        // English from inside the Russian tree is the other tree too --
+        // there is no English table to load here. Not installed: stay.
+        if (!m_Stack.englishTree().empty()) m_Stack.UseLanguageTree(m_Stack.englishTree());
+    } else {
+        // 0..5 inside the current tree, exactly what options.s's popup
+        // did (a table that is not there changes nothing, per SetLanguage).
+        m_Stack.SetLanguage(choice);
+    }
+    BuildLanguageRows();  // the heading reads the language just chosen
+}
+
+void MenuExecutable::OpenLanguagePage() {
+    if (m_LangPageOpen || m_PortPageOpen) return;
+    m_ParkedRows = std::move(m_Rows);
+    m_Rows.clear();
+    m_ParkedSelectedItem = m_SelectedItem;
+    m_LangPageOpen = true;
+    BuildLanguageRows();
+}
+
+void MenuExecutable::CloseLanguagePage() {
+    if (!m_LangPageOpen) return;
+    m_Rows = std::move(m_ParkedRows);
+    m_ParkedRows.clear();
+    m_LangPageOpen = false;
+    m_SelectedItem = m_ParkedSelectedItem;
+    // Back on options.s's rows, with the selection it had -- and, since a
+    // pick may have rebuilt them under us, with the port link re-checked.
+    EnsureValidSelection();
 }
 
 
@@ -989,6 +1098,17 @@ void MenuExecutable::ActivateSelected() {
                 ClosePortSettings();
                 break;
             }
+            if (row.portRole == kLanguageBackRole) {
+                CloseLanguagePage();
+                break;
+            }
+            // The language page's rows carry the choice itself: options.s
+            // has no handler for them (the six it does have belong to the
+            // popup this page replaced).
+            if (row.langIndex > 0) {
+                ApplyLanguageChoice(row.langIndex - 1);
+                break;
+            }
             InvokeCallback(row.callback);
             break;
         case RowKind::ComboBox:
@@ -1059,6 +1179,16 @@ bool MenuExecutable::InvokeCallback(const std::string& callbackName) {
     // is a bug worth seeing, and it is how the corpus's genuinely dead
     // rows, `MenuQuit`/`MenuBack`/`ExitMenu`, announce themselves).
     if (callbackName.empty()) return false;
+    // options.s's Language row opens the script's own popup, whose six
+    // entries are literals baked into the script and so cannot include
+    // Russian -- that is another tree of files, not one of SetLanguage's
+    // tables. The port's page replaces it. Every other callback keeps the
+    // script-first order below.
+    if (callbackName == "PopLanguage" && !m_PortPageOpen && !m_LangPageOpen &&
+        IsOptionsScript(m_ScriptName)) {
+        OpenLanguagePage();
+        return true;
+    }
     skRValueArray args;
     skRValue ret;
     skExecutableContext ctxt(&m_Stack.interpreter());
@@ -1119,6 +1249,12 @@ bool MenuExecutable::GoBack() {
     // page and must not run from here.
     if (m_PortPageOpen) {
         ClosePortSettings();
+        return true;
+    }
+    if (m_LangPageOpen) {
+        // M133's own rule for the port page: back on this page means back
+        // to Options, never through the script's chain.
+        CloseLanguagePage();
         return true;
     }
     MenuExecutable* before = m_Stack.currentMenu();
@@ -1389,7 +1525,9 @@ bool MenuExecutable::method(const skString& methodName, skRValueArray& args,
     // is never offered in the shipped game; the string it compares against
     // is a leftover. The popup's title line reads "Language: English".
     if (methodName == skString("GetLanguageStr") && args.entries() == 0) {
-        returnValue = skRValue(skString(LanguageDisplayString(m_Stack.language()).c_str()));
+        // ...with the language page's own numbering, so inside game-rus it
+        // says Russian rather than the English index m_Language holds.
+        returnValue = skRValue(skString(LanguageDisplayString(CurrentLanguageChoice()).c_str()));
         return true;
     }
     // M99: GameEngine case 0x72. `SetLanguage()` with no argument is

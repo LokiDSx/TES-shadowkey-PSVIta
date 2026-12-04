@@ -89,6 +89,15 @@ MenuStack::MenuStack(std::string scriptRoot, skInterpreter& interpreter,
     // M59: the merchant product database. Every merchant creature stocks
     // itself out of this one catalogue -- see store.h.
     m_Products.Load(m_ScriptRoot);
+    // Which of the two language trees this run is in, and which one it
+    // could still switch to (language.h) -- read once, here, from the root
+    // the app booted with.
+    {
+        const LanguageTrees trees = DetectLanguageTrees(m_ScriptRoot);
+        m_RussianTree = trees.russian;
+        m_EnglishTree = trees.english;
+        m_UsingRussianTree = trees.usingRussian;
+    }
     RegisterGameConstants(interpreter);
     // M18: `Level` is a bare global every real script can reach (docs/
     // SIMKIN_NATIVE_API.md's Zone/Level+Zone effects), never obtained via
@@ -222,6 +231,9 @@ void MenuStack::OpenMenu(const std::string& simkinPath, skiExecutable* opener) {
     // M133: Options always opens on its main page, whatever page the last
     // visit was left on.
     menu->ClosePortSettings();
+    // The same for the port's language page, whose parked rows are the
+    // script's own Options rows and must not outlive the screen.
+    menu->CloseLanguagePage();
     m_Current = menu;
     ++m_OpenSerial;       // M133, see openSerial()
     m_MenuActive = true;  // M95: FUN_100779b8's `mgr+0x48 = 1`
@@ -454,6 +466,27 @@ bool MenuStack::SetLanguage(int language) {
         return false;
     }
     *m_Strings = std::move(loaded);
+    return true;
+}
+
+bool MenuStack::UseLanguageTree(const std::string& root) {
+    // Load first, switch second: a root without a string table must not
+    // leave this stack reading one tree while naming another.
+    if (m_Strings) {
+        sk::StringTable loaded;
+        if (!loaded.Load(root + "/stringtable.eng")) return false;
+        *m_Strings = std::move(loaded);
+    }
+    m_ScriptRoot = root;
+    m_Language = 0;  // that tree's stringtable.eng *is* its language
+    const LanguageTrees trees = DetectLanguageTrees(m_ScriptRoot);
+    m_RussianTree = trees.russian;
+    m_EnglishTree = trees.english;
+    m_UsingRussianTree = trees.usingRussian;
+    // Everything else the new root serves (menus, Alpha.txt, credits) is
+    // read from it on demand from here on, and everything already loaded
+    // came from files both trees carry identically.
+    if (m_OnScriptRootChanged) m_OnScriptRootChanged(m_ScriptRoot);
     return true;
 }
 

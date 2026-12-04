@@ -20,7 +20,12 @@
 //      captured and swapped, a cancelled capture, reset to defaults.
 //   3. The settings file: SaveConfig, Quit, QuitGame and its failure screen,
 //      and DeleteAllGames switching saving off.
+//   4. The language page that replaces options.s's popup, and the tree
+//      switch behind Russian (a `game`/`game-rus` fixture built in the
+//      temp directory -- the real install's own parent is not named that
+//      way, so it has no pair to detect).
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -343,6 +348,98 @@ int main(int argc, char** argv) {
             Check(reported && !FileExists(path),
                   "SaveConfig() then reports success and writes nothing (`+0x14a78` jumps to return 1)");
             std::remove(path.c_str());
+        }
+    }
+
+    // ---------------------------------------------------------------
+    // Part 4: the language page, and the tree switch behind Russian.
+    // ---------------------------------------------------------------
+    std::printf("\n== Part 4: the language page ==\n");
+    {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const fs::path pair = fs::temp_directory_path(ec) / "m99_language_trees";
+        fs::remove_all(pair, ec);
+        fs::create_directories(pair / "game", ec);
+        fs::create_directories(pair / "game-rus", ec);
+        // The two files this part reads: a real string table, so
+        // UseLanguageTree has something to load, and options.s, so the
+        // screen the page hangs off opens. Both trees get the same pair --
+        // what is being checked is the machinery, not which text is in
+        // which file.
+        const fs::path table = fs::path(root) / "StringTable.eng";
+        const fs::path optionsScript = fs::path(root) / "Options.s";
+        fs::copy_file(table, pair / "game" / "StringTable.eng", ec);
+        fs::copy_file(table, pair / "game-rus" / "StringTable.eng", ec);
+        fs::copy_file(optionsScript, pair / "game" / "Options.s", ec);
+        fs::copy_file(optionsScript, pair / "game-rus" / "Options.s", ec);
+        // forward slashes, the way DetectLanguageTrees() spells the sibling
+        const std::string engTree = (pair / "game").generic_string();
+        const std::string rusTree = (pair / "game-rus").generic_string();
+
+        sk_b::LanguageTrees trees = sk_b::DetectLanguageTrees(engTree);
+        Check(!trees.usingRussian && trees.english == engTree && trees.russian == rusTree,
+              "DetectLanguageTrees: <root>/game sees the game-rus beside it");
+        trees = sk_b::DetectLanguageTrees(rusTree);
+        Check(trees.usingRussian && trees.russian == rusTree && trees.english == engTree,
+              "...and <root>/game-rus says it is in the Russian one");
+        trees = sk_b::DetectLanguageTrees(root);
+        Check(!trees.usingRussian && trees.russian.empty() && trees.english.empty(),
+              "a tree not named game/game-rus has no pair, so no switch is offered");
+
+        sk_b::MenuStack pairStack(engTree, interpreter, &strings);
+        Check(!pairStack.UsingRussianTree() && pairStack.russianTree() == rusTree,
+              "a stack booted from game/ knows the Russian tree next door");
+        pairStack.OpenMenu("Options");
+        Menu* pairOptions = pairStack.currentMenu();
+        Check(pairOptions != nullptr, "options.s opens from the fixture");
+        if (pairOptions) {
+            Check(pairOptions->InvokeCallback("PopLanguage"),
+                  "options.s's Language row opens the port's page instead of its popup");
+            Check(pairOptions->languagePageOpen(), "...which is up");
+            bool russianRow = false;
+            bool latinRow = false;
+            for (const Menu::MenuRow& row : pairOptions->rows()) {
+                if (row.langIndex == 7) {
+                    russianRow = row.literalText == sk_b::LanguageName(6) &&
+                                 !row.literalText.empty() &&
+                                 static_cast<unsigned char>(row.literalText[0]) >= 0x80;
+                }
+                if (row.langIndex == 1) latinRow = row.literalText == "English";
+            }
+            Check(russianRow && latinRow,
+                  "the page lists English and a Russian row in cyrillic_bytes' encoding");
+            pairOptions->CloseLanguagePage();
+            Check(!pairOptions->languagePageOpen(), "Back puts options.s's rows back");
+        }
+
+        bool appTold = false;
+        pairStack.SetScriptRootChangedHandler(
+            [&](const std::string& changed) { appTold = changed == rusTree; });
+        Check(pairStack.UseLanguageTree(rusTree),
+              "UseLanguageTree(game-rus) loads that tree's string table");
+        Check(pairStack.UsingRussianTree() && pairStack.language() == 0 &&
+                  pairStack.scriptRoot() == rusTree && appTold,
+              "...making the stack Russian, at language 0, and telling the app");
+        Check(!strings.Get(4032).empty(), "the new root's table is the one in use");
+        Check(!pairStack.UseLanguageTree((pair / "not-a-tree").generic_string()) &&
+                  pairStack.scriptRoot() == rusTree,
+              "a root with no string table changes nothing at all");
+        Check(pairStack.UseLanguageTree(engTree) && !pairStack.UsingRussianTree(),
+              "and back to game/");
+
+        // The same page on the run's own root, which has no pair beside it:
+        // everything but the row that would need one.
+        stack.OpenMenu("Options");
+        if (Menu* own = stack.currentMenu()) {
+            own->InvokeCallback("PopLanguage");
+            bool russianRow = false;
+            for (const Menu::MenuRow& row : own->rows()) {
+                if (row.langIndex == 7) russianRow = true;
+            }
+            Check(own->languagePageOpen() && !russianRow,
+                  "a root with no game-rus beside it offers no Russian row");
+            own->CloseLanguagePage();
         }
     }
 

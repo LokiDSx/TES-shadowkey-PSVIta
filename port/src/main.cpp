@@ -3863,7 +3863,9 @@ void RenderBootScreen(sk::Backbuffer& backbuffer, sk::SpriteArchive& sprites,
 //     game/        the English install's system/apps/6r51, copied as-is
 //     game-rus/    the same tree with the Russian overlay's files on top
 //     fonts/       Ceurope.gdr, Browsereur.gdr
-//     language.txt optional: "rus" picks game-rus, anything else game/
+//     language.txt "rus" boots game-rus, anything else game/ -- written by
+//                  the Options screen's language page, so the player picks
+//                  it there rather than by editing this file
 //     shadowkey_port.log, *.set, *.sav, mp_host.txt   (written here)
 constexpr const char* kVitaDataRoot = "ux0:data/shadowkey";
 
@@ -3904,10 +3906,13 @@ std::string UserDirectory() {
 // Russian is not one of the five languages SetLanguage() switches between
 // (engine/language.h: the shipped install carries its Russian text in the
 // *English* stringtable slot, as a patch over the English tree rather than
-// as a sixth table), so it cannot be chosen from the Options screen -- it
-// is a different set of files, picked before anything is loaded. Hence a
-// plain text file rather than a menu: the choice has to survive a restart
-// anyway, and there is no UI yet that runs before the string table does.
+// as a sixth table), so it cannot be one of options.s's popup entries --
+// those are six literals baked into the script. It is a different set of
+// files, and it is chosen from the port's own language page on the Options
+// screen (menu_executable.h's OpenLanguagePage), which switches the tree in
+// place through MenuStack::UseLanguageTree and rewrites this file so the
+// next boot starts there. The file still decides what a boot reads,
+// because nothing runs before the string table does.
 //
 // Both trees are complete copies of system/apps/6r51; `game-rus` is the
 // English one with the Russian overlay's six files written over it.
@@ -4033,7 +4038,10 @@ int main(int argc, char** argv) {
     // lives in the app's read-only mount and the game data lives on the
     // memory card, so the script root is chosen outright (see
     // VitaScriptRoot above) instead of being derived from exe_dir.h.
-    const std::string defaultScriptRoot = VitaScriptRoot(kVitaDataRoot);
+    // Not const: a language-page tree switch (MenuStack::
+    // UseLanguageTree's handler, below) rewrites it, and `scriptRoot` --
+    // the pointer every load below reads -- is pointed back at it.
+    std::string defaultScriptRoot = VitaScriptRoot(kVitaDataRoot);
 #else
     // Both this and fontPath's default below are resolved relative to the
     // executable's own location (exe_dir.h), not the process's current
@@ -4045,7 +4053,7 @@ int main(int argc, char** argv) {
     // places this exe at <repo>/port/build/, so the repo root is two
     // directories up.
     const std::string repoRoot = sk::ExecutableDirectory() + "/../..";
-    const std::string defaultScriptRoot =
+    std::string defaultScriptRoot =  // not const, see the Vita arm above
         repoRoot +
         "/The-Elder-Scrolls-Travels-Shadowkey_N-Gage_EN-FR-DE-ES-IT_USA-Europe-"
         "EnFrDeEsIt-26102004/system/apps/6r51";
@@ -4189,6 +4197,25 @@ int main(int argc, char** argv) {
 
     skInterpreter interpreter;
     sk_bindings::MenuStack stack(scriptRoot, interpreter, &strings, &soundArchive, &audioEngine);
+    // The language page's tree switch (menu_stack.h's UseLanguageTree):
+    // this run's own scriptRoot follows the new root -- it is the pointer
+    // every zone load, entity init and menu path below reads -- and the
+    // choice lands in language.txt, where VitaScriptRoot() reads it back
+    // on the next boot. Both are best effort: a root with no data
+    // directory beside it simply does not remember.
+    stack.SetScriptRootChangedHandler([&](const std::string& root) {
+        defaultScriptRoot = root;
+        scriptRoot = defaultScriptRoot.c_str();
+        const size_t cut = root.find_last_of("/\\");
+        if (cut == std::string::npos || cut == 0) return;
+        std::string base = root.substr(cut + 1);
+        for (char& c : base) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        // Only `game-rus` means Russian to VitaScriptRoot(); anything else
+        // (only `game` can occur -- DetectLanguageTrees() picked the pair)
+        // is English.
+        std::ofstream out(root.substr(0, cut) + "/language.txt", std::ios::trunc);
+        if (out) out << (base == "game-rus" ? "rus" : "eng") << "\n";
+    });
 
     // M50: save slots are real files now (menu_stack.h). The real game
     // keeps them under `c:\systemppsR51\`; here they go beside the
@@ -4288,6 +4315,19 @@ int main(int argc, char** argv) {
                 }
                 WriteBackbufferPpm(shot, std::string(dumpDir) + "/" + flat + ".ppm");
                 ++written;
+                // The port's language page is not a script menu -- it
+                // replaces options.s's popup on Options -- so a sweep of
+                // script files would never show it. Dump it on the screen
+                // it opens from; the row that switches trees is covered by
+                // m99's checks, which can actually press it.
+                if (name == "Options") {
+                    m->OpenLanguagePage();
+                    m->EnsureValidSelection();
+                    RenderMenu(shot, *m, stack.player(), strings, spriteArchive);
+                    WriteBackbufferPpm(shot, std::string(dumpDir) + "/Options__language.ppm");
+                    ++written;
+                    m->CloseLanguagePage();
+                }
             } catch (skParseException& e) {
                 ++failed;
                 std::printf("  FAIL %-40s parse: %s\n", name.c_str(), e.toString().ptr());

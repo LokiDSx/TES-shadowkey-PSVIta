@@ -114,6 +114,27 @@ public:
     // table loaded. With no string table attached (most tests) only the
     // index moves.
     bool SetLanguage(int language);
+    // Russian is a different *set of files*, not one of SetLanguage's
+    // tables (language.h), so picking it swaps the script root wholesale:
+    // the string table that comes with `root` loads, m_Language goes back
+    // to 0 (that tree's stringtable.eng **is** its language), and the app
+    // is told so it can keep its own scriptRoot in step and rewrite
+    // language.txt for the next boot. False, with nothing changed, when
+    // `root` carries no string table.
+    bool UseLanguageTree(const std::string& root);
+    // The installed trees, as language.h's DetectLanguageTrees saw them at
+    // construction: "" for a tree that is not there (or for a scriptRoot
+    // that is not one of the `game`/`game-rus` pair at all, which is every
+    // dev tree -- and then the language page offers no row needing one).
+    const std::string& russianTree() const { return m_RussianTree; }
+    const std::string& englishTree() const { return m_EnglishTree; }
+    bool UsingRussianTree() const { return m_UsingRussianTree; }
+    // main.cpp's end of a tree switch: its own scriptRoot pointer follows
+    // the new root, and language.txt is written where VitaScriptRoot()
+    // reads it back on the next boot.
+    void SetScriptRootChangedHandler(std::function<void(const std::string&)> handler) {
+        m_OnScriptRootChanged = std::move(handler);
+    }
 
     // Where `dragonstar.set` lives. Empty (every test) makes SaveConfig a
     // success that writes nothing -- the port's own case, not the engine's.
@@ -628,6 +649,10 @@ private:
     std::string SlotPath(int slot) const;
 
     std::string m_ScriptRoot;
+    std::string m_RussianTree;  // language.h's DetectLanguageTrees, at construction
+    std::string m_EnglishTree;
+    bool m_UsingRussianTree = false;
+    std::function<void(const std::string&)> m_OnScriptRootChanged;
     skInterpreter& m_Interpreter;
     sk::StringTable* m_Strings;
     sk::InputState* m_Input = nullptr;  // M80, see SetInput()

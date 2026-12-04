@@ -482,6 +482,18 @@ d-pad still reads the navigation slots; the Windows mapping is untouched
   French/Spanish/Ukrainian tables (a pre-existing fold, untouched) and
   anything else past the map. The Vita key-name labels above are ASCII
   and survive in either language.
+- Choosing the language is the player's now, not `language.txt`'s:
+  options.s's own Language row opens the port's language page instead of
+  the script's popup (that popup's six entries are literals baked into the
+  script, so Russian could never be one of them). The page offers
+  English/Español/Deutsch/Français/Italiano/UK English as `SetLanguage`
+  inside whichever tree is mounted, and Russian as the *other* tree
+  (`game` ↔ `game-rus`, `MenuStack::UseLanguageTree`), which reloads the
+  string table, moves the script root everything read from there on
+  follows (menus, `Alpha.txt`, credits) and rewrites `language.txt` so the
+  next boot starts in it. A tree that is not installed gets no row, and a
+  root that is not one of those two names -- every dev tree -- has no
+  sibling to offer.
 
 ## Labels applied
 

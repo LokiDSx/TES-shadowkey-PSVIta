@@ -370,6 +370,16 @@ public:
     bool portSettingsOpen() const { return m_PortPageOpen; }
     void OpenPortSettings();
     void ClosePortSettings();
+    // The language page: options.s's own Language row (`PopLanguage`)
+    // opens this instead of the script's popup, because Russian -- the
+    // language a Russian-speaking player wants first -- is another tree of
+    // files rather than one of SetLanguage's tables, and the popup is
+    // built by script from six fixed literals. Same parked-rows shape as
+    // OpenPortSettings(): the script's rows wait in m_ParkedRows while
+    // this page's own are up.
+    bool languagePageOpen() const { return m_LangPageOpen; }
+    void OpenLanguagePage();
+    void CloseLanguagePage();
     // Cycles the currently selected row's value if it's a ComboBox (fires
     // its SetCallback() handler on change) or nudges it if it's a Slider
     // (M28, the real Options screen's two volume rows -- applies the new
@@ -575,6 +585,10 @@ public:
         // port page's Back row, 3 = the port page's title. 0 for every row
         // a script built.
         int portRole = 0;
+        // The language page's rows: 1 + the choice the row picks, in
+        // language.h's own numbering (0..5 the six tables, 6 Russian), or
+        // 0 for every row that is not one. See ApplyLanguageChoice().
+        int langIndex = 0;
     };
     const std::vector<MenuRow>& rows() const { return m_Rows; }
 
@@ -817,6 +831,16 @@ private:
     MenuRow& AddNativeItem(int textId, const std::string& callback);
     void SelectFirstSelectableRow();
     void BuildConfigKeysPage(int page);
+    // The language page's row list, built (and rebuilt after a pick) out
+    // of language.h's names -- see OpenLanguagePage().
+    void BuildLanguageRows();
+    void ApplyLanguageChoice(int choice);
+    // Which row the page marks as current: language.h's display-only 6
+    // when this run booted the Russian tree and has not moved off it, the
+    // language index otherwise -- straight from m_Language, so an index no
+    // tree answers to keeps reading the way the display switches' defaults
+    // already make it read.
+    int CurrentLanguageChoice() const;
     void BuildKeyDefinition(int action);
     void BuildRedefine();
 
@@ -844,6 +868,7 @@ private:
     std::string m_PrevMenuPath;
     // M133: see portSettingsOpen().
     bool m_PortPageOpen = false;
+    bool m_LangPageOpen = false;
     std::vector<MenuRow> m_ParkedRows;
     int m_ParkedSelectedItem = 0;
     // M90: see SetScriptName(). Set by MenuStack when the screen is built.
