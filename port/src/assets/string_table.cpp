@@ -3,6 +3,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+
+#include "assets/cyrillic_bytes.h"
 #ifdef SK_VITA
 #include <cctype>
 #include <map>
@@ -19,18 +21,23 @@ namespace {
 // and every one of them is below U+0100. The text renderer already treats
 // each byte as a codepoint into the real N-Gage font (bitmap_font.cpp), which
 // carries the Latin-1 block, so keeping the byte is all it takes to draw them.
+// Cyrillic (the Russian overlay) has no byte of its own below U+0100, so it
+// travels in the free 0x80..0xFF bytes instead -- see assets/cyrillic_bytes.h.
 std::string Utf16LeToLatin1(const std::vector<uint16_t>& units) {
     std::string out;
     out.reserve(units.size());
     for (uint16_t u : units) {
         if (u == 0) break;  // trailing NUL
         // M137: TM and the ellipsis travel as their Windows-1252 bytes --
-        // see bitmap_font.cpp's GlyphFor. Everything else past Latin-1 is
-        // still '?'.
+        // see bitmap_font.cpp's GlyphFor.
         if (u == 0x2122) {
             out.push_back(static_cast<char>(0x99));
         } else if (u == 0x2026) {
             out.push_back(static_cast<char>(0x85));
+        } else if (const unsigned char cyr = CyrillicByteFor(u)) {
+            // The Russian overlay's letters, and the two punctuation
+            // marks its prose uses above Latin-1, in their free bytes.
+            out.push_back(static_cast<char>(cyr));
         } else {
             out.push_back(u < 0x100 ? static_cast<char>(static_cast<unsigned char>(u)) : '?');
         }
@@ -157,10 +164,11 @@ bool StringTable::Load(const std::string& path) {
         // token, so ParseActionText never sees it, and a Vita has no
         // keypad for it to name. Rewritten here, once, to the pad control
         // that key's default action comes out of; Get() stays a plain
-        // lookup. The Russian overlay's own key phrasing does not survive
-        // Utf16LeToLatin1 (its Cyrillic folds to '?') -- that folding is a
-        // pre-existing gap of its own -- but its untranslated English
-        // hints (2157 and friends) are rewritten like any other.
+        // lookup. The Russian overlay's own key phrasing is Cyrillic,
+        // which travels in its free bytes (assets/cyrillic_bytes.h) and
+        // draws through the placeholder font like any other text -- but
+        // its untranslated English hints (2157 and friends) are
+        // rewritten like any other.
         RewriteVitaKeyProse(&entry);
 #endif
         entries_.push_back(std::move(entry));

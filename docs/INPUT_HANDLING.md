@@ -466,12 +466,22 @@ d-pad still reads the navigation slots; the Windows mapping is untouched
   dialogue text (very likely, given SimKin dialogue scripts reference
   numeric-looking IDs in similar ranges elsewhere) — not surveyed broadly
   this pass, only the specific IDs needed for controls.
-- The Russian overlay reads as question marks: `game-rus`'s
-  `StringTable.eng` carries real Cyrillic (U+0400 block), which
-  `Utf16LeToLatin1` folds to `?`, and the game's own font draws the
-  Latin-1 block only. Not attempted here — it needs both halves (keep the
-  code points through the fold, and glyphs to draw them with). The
-  Vita key-name labels above are ASCII and survive in either language.
+- The Russian overlay's Cyrillic — fixed this pass: it used to read as
+  question marks, since `game-rus`'s `StringTable.eng` carries real
+  Cyrillic (U+0400 block) which `Utf16LeToLatin1` folded to `?`. It now
+  travels in the free 0x80..0xFF bytes no shipped string table uses
+  (`assets/cyrillic_bytes.h` — 68 codepoints into 88 free bytes, the
+  other 38 taken by the Latin-1 accents of the five other languages, so
+  those are untouched), encoded by `Utf16LeToLatin1` and `Alpha.txt`'s
+  reader (the name screen's key labels and the letters they type),
+  decoded by `GlyphFor` and drawn by the placeholder 5x7 (blocky caps,
+  uppercase-only like a-z; a real `.gdr` has no Cyrillic either, and the
+  Vita ships no font file at all, so the placeholder is the renderer on
+  both platforms). A typed Russian name round-trips through saves on the
+  same map. Still `?`: U+2014/U+2013/U+2018/U+0152/U+0153 in the
+  French/Spanish/Ukrainian tables (a pre-existing fold, untouched) and
+  anything else past the map. The Vita key-name labels above are ASCII
+  and survive in either language.
 
 ## Labels applied
 

@@ -21,10 +21,13 @@ public:
     // Returns false (logged) on any read/format failure.
     bool Load(const std::string& path);
 
-    // Returns the string at `id`, folded from UTF-16LE to Latin-1: one byte
-    // per codepoint below U+0100, '?' above (M99 -- it was ASCII, which
-    // turned every accent in the four non-English tables into '?'). The
-    // real font draws the Latin-1 block; the placeholder font does not.
+    // Returns the string at `id`, folded from UTF-16LE to one byte per
+    // character: Latin-1 as-is (M99 -- it was ASCII, which turned every
+    // accent in the four non-English tables into '?'), M137's two
+    // Windows-1252 bytes, the Russian overlay's Cyrillic in the free
+    // 0x80..0xFF bytes (assets/cyrillic_bytes.h), '?' for anything else.
+    // The real font draws the Latin-1 block; the placeholder font draws
+    // the Cyrillic bytes; neither covers the rest.
     // Out-of-range ids return "?".
     std::string Get(int id) const;
 

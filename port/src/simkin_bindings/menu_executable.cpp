@@ -12,6 +12,7 @@
 #include <iterator>
 #include <vector>
 
+#include "assets/cyrillic_bytes.h"
 #include "assets/string_table.h"
 #include "assets/zone_display_names.h"
 #include "audio/audio_engine.h"
@@ -1513,13 +1514,24 @@ bool MenuExecutable::method(const skString& methodName, skRValueArray& args,
 
         std::ifstream in(m_Stack.scriptRoot() + "/" + file, std::ios::binary);
         std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        // UTF-16LE, BOM first; every character in the shipped file is ASCII.
+        // UTF-16LE, BOM first. The shipped English file is all ASCII; the
+        // Russian overlay's key labels (and its "Стереть" for DEL) are
+        // Cyrillic, which travels in its free bytes
+        // (assets/cyrillic_bytes.h) so the buttons draw through the same
+        // placeholder glyphs as everything else -- and cols[1]'s character
+        // arrives there too, so the key types that letter into the name.
         std::string text;
         for (size_t i = 0; i + 1 < bytes.size(); i += 2) {
             const unsigned c = static_cast<unsigned char>(bytes[i]) |
                                (static_cast<unsigned char>(bytes[i + 1]) << 8);
             if (c == 0xfeff) continue;
-            text.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+            if (c < 0x80) {
+                text.push_back(static_cast<char>(c));
+            } else if (const unsigned char cyr = sk::CyrillicByteFor(c)) {
+                text.push_back(static_cast<char>(cyr));
+            } else {
+                text.push_back('?');
+            }
         }
         int cx = x0, cy = y + 0x11, rowHeight = 0;
         size_t start = 0;

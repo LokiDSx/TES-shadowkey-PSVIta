@@ -1,5 +1,7 @@
 #include "assets/save_stream.h"
 
+#include "assets/cyrillic_bytes.h"
+
 namespace sk {
 
 namespace {
@@ -125,7 +127,16 @@ void SaveStream::ReadVec3(int32_t& x, int32_t& y, int32_t& z) {
 std::u16string SaveStream::Utf16FromAscii(const std::string& s) {
     std::u16string out;
     out.reserve(s.size());
-    for (unsigned char c : s) out.push_back(static_cast<char16_t>(c));
+    for (unsigned char byte : s) {
+        // A Cyrillic byte (an entered Russian name) goes back to its
+        // real codepoint so the name survives the round trip; everything
+        // else keeps its byte, as before (assets/cyrillic_bytes.h).
+        if (const char32_t cyr = CyrillicCodeAtFor(byte)) {
+            out.push_back(static_cast<char16_t>(cyr));
+        } else {
+            out.push_back(static_cast<char16_t>(byte));
+        }
+    }
     return out;
 }
 
@@ -133,9 +144,18 @@ std::string SaveStream::AsciiFromUtf16(const std::u16string& s) {
     std::string out;
     out.reserve(s.size());
     // Everything the game puts through the wide path is a script
-    // identifier or an entered character name, i.e. ASCII; anything else
-    // is replaced rather than silently truncated to its low byte.
-    for (char16_t c : s) out.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    // identifier or an entered character name -- ASCII, plus the
+    // Cyrillic a Russian name came back as; anything else is replaced
+    // rather than silently truncated to its low byte.
+    for (char16_t c : s) {
+        if (c < 0x80) {
+            out.push_back(static_cast<char>(c));
+        } else if (const unsigned char cyr = CyrillicByteFor(c)) {
+            out.push_back(static_cast<char>(cyr));
+        } else {
+            out.push_back('?');
+        }
+    }
     return out;
 }
 

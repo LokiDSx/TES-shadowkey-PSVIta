@@ -7,6 +7,7 @@
 #include <windows.h>
 #endif
 
+#include "assets/cyrillic_bytes.h"
 #include "assets/gdr_font.h"
 
 namespace sk {
@@ -33,8 +34,15 @@ GdrFont& FontSlot(BitmapFont::Face face) {
 // Windows-1252 bytes, 0x99 and 0x85 (C1 controls no table uses), and they
 // go back to Unicode here, where the .gdr's own code sections are. A font
 // without the glyph falls back to the byte, i.e. draws nothing.
+// The Russian overlay's Cyrillic decodes the same way (its free bytes
+// back to U+04xx -- assets/cyrillic_bytes.h), but with a different
+// fallback: these bytes are not this font's Latin-1 glyphs even where
+// the byte looks like one, so a font without Cyrillic (every real .gdr
+// store) must reach GlyphRows' placeholder, not draw whatever sits at
+// that byte.
 const GdrGlyph* GlyphFor(const GdrFont& font, char c) {
     const unsigned char byte = static_cast<unsigned char>(c);
+    if (const char32_t cyr = CyrillicCodeAtFor(byte)) return font.GetGlyph(cyr);
     char32_t code = byte;
     if (byte == 0x99) code = 0x2122;
     if (byte == 0x85) code = 0x2026;
@@ -307,6 +315,110 @@ const char* const* GlyphRows(char c) {
                                            ".##..", ".##..", "....."};
     static const char* const kHyphen[7] = {".....", ".....", ".....", "#####",
                                             ".....", ".....", "....."};
+
+    // Cyrillic for the Russian overlay (assets/cyrillic_bytes.h decodes
+    // its bytes). Same blocky 5x7 rules as above; letters that are
+    // letter-for-letter the Latin ones (А=А, В=B, Е=E, К=K, М=M, Н=H,
+    // О=O, Р=P, С=C, Т=T, У=Y, Х=X) reuse those arts rather than
+    // duplicating them, and both cases draw the uppercase art exactly as
+    // a-z does in the switch below.
+    static const char* const kCyrBe[7] = {"####.", "#....", "#....", "####.",
+                                           "#...#", "#...#", "####."};  // Б
+    static const char* const kCyrGe[7] = {"#####", "#....", "#....", "#....",
+                                           "#....", "#....", "#...."};  // Г
+    static const char* const kCyrDe[7] = {"..##.", ".#..#", ".#..#", ".#..#",
+                                           ".#..#", "#####", "#...#"};  // Д
+    static const char* const kCyrZhe[7] = {"#.#.#", ".###.", "..#..", "..#..",
+                                            "..#..", ".###.", "#.#.#"};  // Ж
+    static const char* const kCyrZe[7] = {".###.", "#...#", "....#", "..##.",
+                                           "....#", "#...#", ".###."};  // З
+    static const char* const kCyrI[7] = {"#...#", "#..##", "#.#.#", "#.#.#",
+                                          "##..#", "#...#", "#...#"};  // И
+    static const char* const kCyrShortI[7] = {".###.", "#...#", "#..##", "#.#.#",
+                                               "#.#.#", "##..#", "#...#"};  // Й
+    static const char* const kCyrEl[7] = {".#..#", ".#..#", ".#..#", "#...#",
+                                           "#...#", "#...#", "#...#"};  // Л
+    static const char* const kCyrPe[7] = {"#####", "#...#", "#...#", "#...#",
+                                           "#...#", "#...#", "#...#"};  // П
+    static const char* const kCyrEf[7] = {"..#..", ".###.", "#.#.#", "#####",
+                                           "#.#.#", ".###.", "..#.."};  // Ф
+    static const char* const kCyrTse[7] = {"#####", "#...#", "#...#", "#...#",
+                                            "#...#", "#...#", "...##"};  // Ц
+    static const char* const kCyrChe[7] = {"#...#", "#...#", "#...#", "#####",
+                                            "....#", "....#", "....#"};  // Ч
+    static const char* const kCyrSha[7] = {"#.#.#", "#.#.#", "#.#.#", "#.#.#",
+                                            "#.#.#", "#.#.#", "#####"};  // Ш
+    static const char* const kCyrShcha[7] = {"#.#.#", "#.#.#", "#.#.#", "#.#.#",
+                                              "#.#.#", "#####", "...##"};  // Щ
+    static const char* const kCyrHard[7] = {"#####", "....#", "....#", ".####",
+                                             "#...#", "#...#", ".####"};  // Ъ
+    static const char* const kCyrYery[7] = {"..#.#", "..#.#", "..#.#", ".##.#",
+                                             "#.#.#", "#.#.#", ".##.#"};  // Ы
+    static const char* const kCyrSoft[7] = {"....#", "....#", "....#", ".####",
+                                             "#...#", "#...#", ".####"};  // Ь
+    static const char* const kCyrE[7] = {".###.", "#...#", "....#", ".####",
+                                          "....#", "#...#", ".###."};  // Э
+    static const char* const kCyrYu[7] = {"#.###", "#.#.#", "#.#.#", "###.#",
+                                           "#.#.#", "#.#.#", "#.###"};  // Ю
+    static const char* const kCyrYa[7] = {".####", "#...#", "#...#", ".####",
+                                           "..#.#", ".#..#", "#...#"};  // Я
+    static const char* const kCyrIo[7] = {".###.", "#####", "#....", "#....",
+                                           "####.", "#....", "#####"};  // Ё
+    static const char* const kRightQuote[7] = {"...#.", "...#.", ".....", ".....",
+                                                ".....", ".....", "....."};  // ’
+    static const char* const kNumero[7] = {"#...#", "##..#", "#.#.#", "#..##",
+                                            ".###.", ".#.#.", ".###."};  // №
+
+    // The Russian overlay's bytes decode through assets/cyrillic_bytes.h.
+    // Unmapped bytes (and every ASCII one) fall through to the switch
+    // below untouched.
+    const char32_t cyr = CyrillicCodeAtFor(static_cast<unsigned char>(c));
+    if (cyr) {
+        char32_t up = cyr;
+        if (up >= 0x0430 && up <= 0x044F) {
+            up -= 0x20;  // а..я -> А..Я, as toupper does for a-z
+        } else if (up == 0x0451) {
+            up = 0x0401;  // ё -> Ё
+        }
+        switch (up) {
+            case 0x0401: return kCyrIo;
+            case 0x0410: return kA;
+            case 0x0411: return kCyrBe;
+            case 0x0412: return kB;
+            case 0x0413: return kCyrGe;
+            case 0x0414: return kCyrDe;
+            case 0x0415: return kE;
+            case 0x0416: return kCyrZhe;
+            case 0x0417: return kCyrZe;
+            case 0x0418: return kCyrI;
+            case 0x0419: return kCyrShortI;
+            case 0x041A: return kK;
+            case 0x041B: return kCyrEl;
+            case 0x041C: return kM;
+            case 0x041D: return kH;
+            case 0x041E: return kO;
+            case 0x041F: return kCyrPe;
+            case 0x0420: return kP;
+            case 0x0421: return kC;
+            case 0x0422: return kT;
+            case 0x0423: return kY;
+            case 0x0424: return kCyrEf;
+            case 0x0425: return kX;
+            case 0x0426: return kCyrTse;
+            case 0x0427: return kCyrChe;
+            case 0x0428: return kCyrSha;
+            case 0x0429: return kCyrShcha;
+            case 0x042A: return kCyrHard;
+            case 0x042B: return kCyrYery;
+            case 0x042C: return kCyrSoft;
+            case 0x042D: return kCyrE;
+            case 0x042E: return kCyrYu;
+            case 0x042F: return kCyrYa;
+            case 0x2019: return kRightQuote;
+            case 0x2116: return kNumero;
+            default: break;
+        }
+    }
 
     switch (std::toupper(static_cast<unsigned char>(c))) {
         case ' ': return kSpace;
