@@ -577,6 +577,26 @@ public:
     // build, and transforming, clipping and projecting every triangle.
     // `raster` is the pixel work. At the native size the two are
     // interleaved in one pass, and the whole frame is reported as `record`.
+    //
+    // `phases` splits the GPU frame's *chunks* -- the parallel middle of
+    // `record` -- by what the work is, as CPU time summed over the chunks
+    // (so they add up to roughly `chunks * average thread count`, not to the
+    // `chunks` wall the record split reports). The split exists to decide
+    // what a vertex-shader transform can remove: `faceXform`/`modelBody`
+    // are the transform and per-vertex work a shader would take over,
+    // `probe`/`faceTri`/`modelPrep` are what the CPU would still have to
+    // do, and `rest` is everything around them (chunk setup, sky,
+    // billboards). `jobWall` is the sum of the chunks' own durations, the
+    // check that the phases did not swallow a phase somewhere.
+    struct RecordPhases {
+        double probe = 0.0;      // face loop: the probe-column clear test
+        double faceXform = 0.0;  // face loop: corners -- transform, UV, light
+        double faceTri = 0.0;    // face loop: near clip, project, emit
+        double modelPrep = 0.0; // model: frustum cull, placement matrix
+        double modelBody = 0.0;  // model: faces -- transform, clip, emit
+        double rest = 0.0;       // chunk setup, sky, billboards
+        double jobWall = 0.0;    // the chunks' durations, summed
+    };
     struct Timings {
         double recordMs = 0.0;
         double rasterMs = 0.0;
@@ -601,6 +621,7 @@ public:
         int faceCount = 0;
         int entityCount = 0;
         int commandCount = 0;
+        RecordPhases phases;
     };
     Timings lastTimings() const { return m_Timings; }
 

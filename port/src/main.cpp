@@ -5361,6 +5361,14 @@ int main(int argc, char** argv) {
         double recordTailMs = 0.0;
         double recordFaces = 0.0;
         double recordEntities = 0.0;
+        // The chunks' own phase split (ZoneRenderer::RecordPhases), summed.
+        double phProbe = 0.0;
+        double phFaceXform = 0.0;
+        double phFaceTri = 0.0;
+        double phModelPrep = 0.0;
+        double phModelBody = 0.0;
+        double phRest = 0.0;
+        double phJobWall = 0.0;
 #endif
 #ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
         unsigned workerCapacityGrowths = 0;
@@ -6150,6 +6158,14 @@ int main(int argc, char** argv) {
             windowStats.recordTailMs += recordTimings.mergeMs;
             windowStats.recordFaces += recordTimings.faceCount;
             windowStats.recordEntities += recordTimings.entityCount;
+            const auto& recPhases = recordTimings.phases;
+            windowStats.phProbe += recPhases.probe;
+            windowStats.phFaceXform += recPhases.faceXform;
+            windowStats.phFaceTri += recPhases.faceTri;
+            windowStats.phModelPrep += recPhases.modelPrep;
+            windowStats.phModelBody += recPhases.modelBody;
+            windowStats.phRest += recPhases.rest;
+            windowStats.phJobWall += recPhases.jobWall;
 #endif
             const auto duration = presentDone - windowStats.since;
             if (duration >= std::chrono::seconds(5)) {
@@ -6200,6 +6216,20 @@ int main(int argc, char** argv) {
                     windowStats.recordEntities / n);
                 sk::WriteRenderReport("GXM record split (ms/frame)", windowStats.frames,
                                       windowStats.recordMs, detail);
+                // The chunks split by what the work is, in CPU time summed
+                // over the chunks (so `job wall` is above the record split's
+                // `chunks` wall by the average thread count). `face xform` +
+                // `model body` is the transform and per-vertex work a
+                // vertex-shader spike would take over; `job wall` against the
+                // pool line says the phases did not swallow a phase.
+                std::snprintf(detail, sizeof(detail),
+                    " | probe %.2f | face xform %.2f | face tri %.2f | model prep %.2f | model body %.2f | rest %.2f | job wall %.2f",
+                    windowStats.phProbe / n, windowStats.phFaceXform / n,
+                    windowStats.phFaceTri / n, windowStats.phModelPrep / n,
+                    windowStats.phModelBody / n, windowStats.phRest / n,
+                    windowStats.phJobWall / n);
+                sk::WriteRenderReport("GXM record phases (ms/frame)", windowStats.frames,
+                                      windowStats.phJobWall, detail);
                 // Does the pool actually run on every core? `jobs/wall` is the
                 // average concurrency, `peak` the most jobs at once -- 1 there
                 // means the record's chunks were drained by one thread alone.

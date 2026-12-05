@@ -1590,7 +1590,18 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                   uint8_t* objectIds = nullptr, uint8_t objectId = 0, int flashLevel = -1,
                   int fogPercent = 100, const ObjectProbeFrustum* probeFrustum = nullptr,
                   std::vector<ModelViewPosition>* recordPositions = nullptr,
-                  const std::vector<ModelViewPosition>* reusePositions = nullptr) {
+                  const std::vector<ModelViewPosition>* reusePositions = nullptr,
+                  ZoneRenderer::RecordPhases* ph = nullptr) {
+    // Chunk-phase instrumentation: `modelPrep` is everything up to the
+    // placement matrix (the cull above it returns early), `modelBody` the
+    // face loop after it. Null `ph` -- every non-chunk caller -- skips the
+    // clocks entirely.
+    using PhClock = std::chrono::steady_clock;
+    const auto phStart = ph ? PhClock::now() : PhClock::time_point{};
+    const auto phAddPrep = [&] {
+        if (ph) ph->modelPrep +=
+            std::chrono::duration<double, std::milli>(PhClock::now() - phStart).count();
+    };
     // M35: see kModelForwardYawOffset -- a model's forward is its local
     // +Z, so a heading measured from world +X needs a quarter turn taken
     // out of it before it can be used as a rotation of the local axes.
@@ -1637,7 +1648,10 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                 std::fabs(camX) + std::fabs(camY) + std::fabs(camZ));
             const float paddedRadius = radius + slack;
             if ((rforward - paddedRadius > kNearPlane || rforward + paddedRadius < kNearPlane) &&
-                probeFrustum->Excludes(rright, rup, rforward, paddedRadius)) return;
+                probeFrustum->Excludes(rright, rup, rforward, paddedRadius)) {
+                phAddPrep();
+                return;
+            }
         }
         // The screen maps |right| <= forward * (width/2 / focalX), which is
         // the wedge the two planes below bound; the plane normals carry a
@@ -1646,9 +1660,22 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         const float tanY = (sink.height() * 0.5f) / focalY;
         const float lenX = std::sqrt(tanX * tanX + 1.0f);
         const float lenY = std::sqrt(tanY * tanY + 1.0f);
-        if (std::fabs(rright) - tanX * rforward > radius * lenX) return;
-        if (std::fabs(rup) - tanY * rforward > radius * lenY) return;
+        if (std::fabs(rright) - tanX * rforward > radius * lenX) {
+            phAddPrep();
+            return;
+        }
+        if (std::fabs(rup) - tanY * rforward > radius * lenY) {
+            phAddPrep();
+            return;
+        }
     }
+    if (ph) ph->modelPrep +=
+        std::chrono::duration<double, std::milli>(PhClock::now() - phStart).count();
+    const auto phMid = ph ? PhClock::now() : PhClock::time_point{};
+    const auto phAddBody = [&] {
+        if (ph) ph->modelBody +=
+            std::chrono::duration<double, std::milli>(PhClock::now() - phMid).count();
+    };
 
     // M71 -- the placement transform, now `BuildRotationMatrix3x4`
     // (0x10073a70) verbatim instead of the yaw-only special case that
@@ -1758,7 +1785,10 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         }
         // No edge of a triangle can cross the near plane if all positions
         // are outside it. The old polygon clip returned no corners.
-        if (!anyInFront) return;
+        if (!anyInFront) {
+            phAddBody();
+            return;
+        }
     }
     for (const ModelFace& face : model.faces) {
         if (face.vA < 0 || face.vB < 0 || face.vC < 0 ||
@@ -1842,6 +1872,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                                objectId, flashLevel, &zone);
         }
     }
+    phAddBody();
 }
 
 // M79 -- `FUN_1008b25c` + `FUN_1004f91c` + `FUN_1004f218`'s blit, for one
@@ -2413,7 +2444,12 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // everything would have recorded, so the frame is the same pixel for
     // pixel. See the dispatch at the bottom of Render().
     auto submitAll = [&](TriangleSink& sink, size_t faceBegin, size_t faceEnd,
-                         size_t entityBegin, size_t entityEnd, bool tail) {
+                         size_t entityBegin, size_t entityEnd, bool tail,
+                         RecordPhases* ph) {
+        using PhClock = std::chrono::steady_clock;
+        const auto phSpan = [](PhClock::time_point a, PhClock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         // M70: the skybox (<zone>.zsk), first and underneath everything.
         //
         // In `Render3DScene` this draw and the flat background fill above are
@@ -2434,6 +2470,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         for (size_t faceIndex = faceBegin; faceIndex < faceEnd; ++faceIndex) {
             const Face& face = faces[faceIndex];
             const SurfaceRecord& sur = zone.surface(face.surIndex);
+            const PhClock::time_point phT0 = ph ? PhClock::now() : PhClock::time_point{};
 
             if (objectProbes) {
                 // The probe rasterizer writes one column only (kProbes clips
@@ -2473,11 +2510,18 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 // Skip only with a full pixel of clearance, so the floor and
                 // ceil the rasterizer derives from sx cannot reach the column.
                 const float clearRight = rMin * focalX - 1.0f;
-                if (clearRight > 0.0f && clearRight * clearRight > d2Max) continue;
+                if (clearRight > 0.0f && clearRight * clearRight > d2Max) {
+                    if (ph) ph->probe += phSpan(phT0, PhClock::now());
+                    continue;
+                }
                 const float clearLeft = -rMax * focalX - 1.0f;
-                if (clearLeft > 0.0f && clearLeft * clearLeft > d2Max) continue;
+                if (clearLeft > 0.0f && clearLeft * clearLeft > d2Max) {
+                    if (ph) ph->probe += phSpan(phT0, PhClock::now());
+                    continue;
+                }
             }
 
+            const PhClock::time_point phT1 = ph ? PhClock::now() : PhClock::time_point{};
             std::array<ViewVertex, 4> localVertices;
             auto& vv = record ? record->faceVertices[faceIndex] : localVertices;
             for (int i = 0; !reuseFaces && i < 4; ++i) {
@@ -2570,6 +2614,11 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             // near-camera surfaces and nothing else. It is also the better
             // answer: the band is now picked from the triangles actually being
             // rasterized.
+            const PhClock::time_point phT2 = ph ? PhClock::now() : PhClock::time_point{};
+            if (ph) {
+                ph->probe += phSpan(phT0, phT1);
+                ph->faceXform += phSpan(phT1, phT2);
+            }
             constexpr int kQuadTriangles[2][3] = {{0, 1, 2}, {0, 2, 3}};
             for (const auto& tri : kQuadTriangles) {
                 const auto& vertices = reuseFaces ? reuse->faceVertices[faceIndex] : vv;
@@ -2594,6 +2643,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     sink.Surface(pv[0], pv[i], pv[i + 1], zone, sur.textureIndex, face.hueGroup);
                 }
             }
+            if (ph) ph->faceTri += phSpan(phT2, PhClock::now());
         }
 
         // M8: placed entities (props, monsters, doors, ...) resolved via
@@ -2662,7 +2712,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             static_cast<uint8_t>(pe.objectId & 0xFF),
                             pe.flashLevel, fogPercent, probeFrustum ? &*probeFrustum : nullptr,
                             record ? &record->modelPositions[entityIndex] : nullptr,
-                            reuse ? &reuse->modelPositions[entityIndex] : nullptr);
+                            reuse ? &reuse->modelPositions[entityIndex] : nullptr, ph);
                 if (range == AuditModel)
                     auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {
@@ -2691,7 +2741,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             camera.z + kSkyboxUpOffset, camX, camY, camZ, cosYaw, sinYaw,
                             cosPitch, sinPitch, focalX, focalY, /*entityYaw=*/0.0f, kSkyboxScale,
                             /*frameIndex=*/0, /*asSkybox=*/true, 0.0f, 0.0f, nullptr, 0, -1,
-                            fogPercent);
+                            fogPercent, nullptr, nullptr, nullptr, ph);
             }
         }
 
@@ -2734,11 +2784,16 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         }
         if (parts.size() < chunkCount) parts.resize(chunkCount);
         std::array<unsigned, BandPool::kMaxSharedThreads * 6 + 1> capacityGrowths;
+        // One phase slot per chunk: jobs run concurrently, so each writes
+        // only its own slot and the totals are summed after the Run.
+        std::array<RecordPhases, BandPool::kMaxSharedThreads * 6 + 1> phases{};
         // Everything up to here is the serial head: the visibility march, the
         // ring, TILE_CULL, CollectFaces and the model resolution above.
         const double serialMs = msSince(frameStart);
         BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
             const size_t i = static_cast<size_t>(c);
+            RecordPhases& ph = phases[i];
+            const auto jobStart = std::chrono::steady_clock::now();
             GpuFrame& part = parts[i];
             part.Clear();
             const size_t vertexCapacity = part.vertices.capacity();
@@ -2746,16 +2801,20 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             TriangleSink sink(part, targetWidth, targetHeight, cacheGpuModelProjection);
             if (i < faceChunks) {
                 submitAll(sink, faces.size() * i / faceChunks, faces.size() * (i + 1) / faceChunks,
-                          0, 0, /*tail=*/false);
+                          0, 0, /*tail=*/false, &ph);
             } else if (i < faceChunks + entityChunks) {
                 const size_t e = i - faceChunks;
                 submitAll(sink, 0, 0, entities.size() * e / entityChunks,
-                          entities.size() * (e + 1) / entityChunks, /*tail=*/false);
+                          entities.size() * (e + 1) / entityChunks, /*tail=*/false, &ph);
             } else {
-                submitAll(sink, 0, 0, 0, 0, /*tail=*/true);
+                submitAll(sink, 0, 0, 0, 0, /*tail=*/true, &ph);
             }
             capacityGrowths[i] = static_cast<unsigned>(part.vertices.capacity() > vertexCapacity) +
                                  static_cast<unsigned>(part.batches.capacity() > batchCapacity);
+            ph.jobWall = std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - jobStart).count();
+            ph.rest = ph.jobWall - (ph.probe + ph.faceXform + ph.faceTri +
+                                    ph.modelPrep + ph.modelBody);
         });
         size_t total = 0;
         const auto mergeStart = Clock::now();
@@ -2821,13 +2880,22 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         m_Timings.mergeMs = msSince(mergeStart);
         m_Timings.faceCount = static_cast<int>(faces.size());
         m_Timings.entityCount = static_cast<int>(entities.size());
+        for (size_t i = 0; i < chunkCount; ++i) {
+            m_Timings.phases.probe += phases[i].probe;
+            m_Timings.phases.faceXform += phases[i].faceXform;
+            m_Timings.phases.faceTri += phases[i].faceTri;
+            m_Timings.phases.modelPrep += phases[i].modelPrep;
+            m_Timings.phases.modelBody += phases[i].modelBody;
+            m_Timings.phases.rest += phases[i].rest;
+            m_Timings.phases.jobWall += phases[i].jobWall;
+        }
         return;
     }
     if (objectProbes) {
         float probeDepth[kProbeCount]{};
         TriangleSink pick(targetWidth, height, probeDepth, m_ProbeObjectIds);
         const auto traversalStart = probeTraversalMs ? Clock::now() : Clock::time_point{};
-        submitAll(pick, 0, faces.size(), 0, entities.size(), /*tail=*/false);
+        submitAll(pick, 0, faces.size(), 0, entities.size(), /*tail=*/false, nullptr);
         if (probeTraversalMs) *probeTraversalMs = msSince(traversalStart);
         return;
     }
@@ -2851,7 +2919,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     const bool reserveRecording = modeTuned && bands > 1;
     if (bands == 1) {
         TriangleSink direct(backbuffer, depthBuffer, /*recording=*/false, cacheModelProjection, preparedRaster, resolveModelPositions);
-        submitAll(direct, 0, faces.size(), 0, entities.size(), /*tail=*/true);
+        submitAll(direct, 0, faces.size(), 0, entities.size(), /*tail=*/true, nullptr);
         m_Timings = Timings{msSince(frameStart), 0.0};
         m_Timings.faceCount = static_cast<int>(faces.size());
         m_Timings.entityCount = static_cast<int>(entities.size());
@@ -2898,13 +2966,13 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         if (reserveRecording) sink.ReserveRecording(m_RecordingCounts[i]);
         if (i < faceChunks) {
             submitAll(sink, faces.size() * i / faceChunks, faces.size() * (i + 1) / faceChunks, 0, 0,
-                      /*tail=*/false);
+                      /*tail=*/false, nullptr);
         } else if (i < faceChunks + entityChunks) {
             const size_t e = i - faceChunks;
             submitAll(sink, 0, 0, entities.size() * e / entityChunks,
-                      entities.size() * (e + 1) / entityChunks, /*tail=*/false);
+                      entities.size() * (e + 1) / entityChunks, /*tail=*/false, nullptr);
         } else {
-            submitAll(sink, 0, 0, 0, 0, /*tail=*/true);
+            submitAll(sink, 0, 0, 0, 0, /*tail=*/true, nullptr);
         }
     });
     m_Timings.recordMs = msSince(frameStart);
