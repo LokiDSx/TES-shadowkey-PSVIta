@@ -111,6 +111,7 @@
 #include <cstring>
 #include <sys/stat.h>
 #endif
+#include "render3d/band_pool.h"
 #include "render3d/camera.h"
 #include "render3d/zone_renderer.h"
 #include "simkin_bindings/combat.h"
@@ -6199,6 +6200,17 @@ int main(int argc, char** argv) {
                     windowStats.recordEntities / n);
                 sk::WriteRenderReport("GXM record split (ms/frame)", windowStats.frames,
                                       windowStats.recordMs, detail);
+                // Does the pool actually run on every core? `jobs/wall` is the
+                // average concurrency, `peak` the most jobs at once -- 1 there
+                // means the record's chunks were drained by one thread alone.
+                const auto pool = sk::BandPool::Shared().TakeStats();
+                std::snprintf(detail, sizeof(detail),
+                    " | runs %llu | wall %.1f ms | jobs %.1f ms | avg x%.2f | peak %d/%d | hw %u",
+                    pool.runs, pool.wallUs / 1000.0, pool.jobUs / 1000.0,
+                    pool.wallUs ? static_cast<double>(pool.jobUs) / pool.wallUs : 0.0,
+                    pool.peak, pool.threads, pool.hardware);
+                sk::WriteRenderReport("GXM band pool (ms/window)", windowStats.frames,
+                                      pool.wallUs / 1000.0, detail);
 #endif
                 windowStats = {};
             }

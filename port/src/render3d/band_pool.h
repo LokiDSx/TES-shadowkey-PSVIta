@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -46,8 +47,33 @@ public:
 
     int threadCount() const { return static_cast<int>(threads_.size()) + 1; }
 
+    // What the pool actually did since the last call: `wallUs` is the sum of
+    // Run durations, `jobUs` the sum of every job's own duration, and `peak`
+    // the most jobs that ever ran at once. `jobUs / wallUs` is the average
+    // concurrency, so a pool that only ever drains on the calling thread
+    // reads 1 here and up to `threads` when every core helps.
+    struct Stats {
+        unsigned long long runs = 0;
+        unsigned long long jobUs = 0;
+        unsigned long long wallUs = 0;
+        int peak = 0;
+        int threads = 0;
+        unsigned hardware = 0;
+    };
+    Stats TakeStats() {
+        Stats s;
+        s.runs = runs_.exchange(0);
+        s.jobUs = jobUs_.exchange(0);
+        s.wallUs = wallUs_.exchange(0);
+        s.peak = peak_.exchange(0);
+        s.threads = threadCount();
+        s.hardware = std::thread::hardware_concurrency();
+        return s;
+    }
+
     void Run(int count, const std::function<void(int)>& job) {
         if (count <= 0) return;
+        const auto runStart = std::chrono::steady_clock::now();
         {
             // The job and counters are only ever written while no worker is
             // inside Drain -- a straggler from the last Run must be out
@@ -64,6 +90,10 @@ public:
         Drain();
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return remaining_ == 0 && active_ == 0; });
+        wallUs_.fetch_add(static_cast<unsigned long long>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - runStart).count()));
+        runs_.fetch_add(1);
     }
 
     // One pool for the process, sized to the machine, created on first use
@@ -79,14 +109,24 @@ private:
     static int DefaultWorkers() {
         const unsigned hw = std::thread::hardware_concurrency();
         const int n = hw == 0 ? 4 : static_cast<int>(hw);
-        return std::max(0, std::min(n, kMaxSharedThreads) - 1);
+        // Parenthesized: windows.h defines min/max as macros, and main.cpp
+        // includes it before this header.
+        return (std::max)(0, (std::min)(n, kMaxSharedThreads) - 1);
     }
 
     void Drain() {
         for (;;) {
             const int i = next_.fetch_add(1);
             if (i >= count_) return;
+            const int running = ++concurrent_;
+            int seen = peak_.load();
+            while (running > seen && !peak_.compare_exchange_weak(seen, running)) {}
+            const auto jobStart = std::chrono::steady_clock::now();
             (*job_)(i);
+            jobUs_.fetch_add(static_cast<unsigned long long>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - jobStart).count()));
+            --concurrent_;
             std::lock_guard<std::mutex> lock(mutex_);
             if (--remaining_ == 0) done_.notify_all();
         }
@@ -131,6 +171,8 @@ private:
     int active_ = 0;  // workers inside Drain
     unsigned long long generation_ = 0;
     bool stop_ = false;
+    std::atomic<unsigned long long> runs_{0}, jobUs_{0}, wallUs_{0};
+    std::atomic<int> peak_{0}, concurrent_{0};
 };
 
 }  // namespace sk

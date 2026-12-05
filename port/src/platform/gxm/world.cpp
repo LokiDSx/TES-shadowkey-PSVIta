@@ -336,11 +336,12 @@ struct State {
     using OpaqueClock = std::chrono::steady_clock;
     OpaqueClock::time_point statsStart{}, lastPresent{};
     std::array<double, 9> frameStages{}, stageTotals{};
-    // `prep`'s own three: the resize/zone upload, the per-batch art lookup
-    // and the vertex pack (dedup + index build) that runs in between the
-    // wait and the submission.
-    double prepZoneMs = 0.0, prepArtMs = 0.0, prepPackMs = 0.0;
-    std::array<double, 3> prepTotals{};
+    // `prep`'s own four: the resize/zone upload, the per-batch art lookup,
+    // the vertex pack, and `fill` -- the part of the pack window that is
+    // actually the fill (the staged memcpy or the serial pack), so that
+    // `pack - fill` is the pool reset and the pool allocation.
+    double prepZoneMs = 0.0, prepArtMs = 0.0, prepPackMs = 0.0, prepFillMs = 0.0;
+    std::array<double, 4> prepTotals{};
     unsigned frames = 0;
     unsigned modelBatches = 0, eligibleBatches = 0, opaqueBatches = 0;
     unsigned modelTris = 0, eligibleTris = 0, opaqueTris = 0;
@@ -1134,6 +1135,10 @@ bool Draw(const GpuFrame& frame) {
 #endif
         }
     };
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER) || \
+    defined(SK_VITA_GXM_OPAQUE_MODELS)
+    const auto fillStart = State::OpaqueClock::now();
+#endif
 #ifdef SK_VITA_GXM_STAGED_PACK
     if (staged) {
 #ifdef SK_VITA_GXM_INDEXED_WORLD
@@ -1162,6 +1167,10 @@ bool Draw(const GpuFrame& frame) {
         packFrame(std::true_type{});
     else
         packFrame(std::false_type{});
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER) || \
+    defined(SK_VITA_GXM_OPAQUE_MODELS)
+    const auto fillDone = State::OpaqueClock::now();
+#endif
 #ifdef SK_VITA_GXM_HD
     auto* clear = static_cast<Vertex*>(vita2d_pool_memalign(3 * sizeof(Vertex), 16));
     if (!clear) return false;
@@ -1439,6 +1448,7 @@ bool Draw(const GpuFrame& frame) {
         s.prepZoneMs = ms(artStart - reuseDone);
         s.prepArtMs = ms(artDone - artStart);
         s.prepPackMs = ms(submitStart - artDone);
+        s.prepFillMs = ms(fillDone - fillStart);
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
         s.frameTiming.priorWaitMs = s.frameStages[0];
         s.frameTiming.worldArtMs = ms(artDone - reuseDone);
@@ -1623,6 +1633,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
             s.prepTotals[0] += s.prepZoneMs;
             s.prepTotals[1] += s.prepArtMs;
             s.prepTotals[2] += s.prepPackMs;
+            s.prepTotals[3] += s.prepFillMs;
             ++s.frames;
 #ifdef SK_VITA_GXM_COMBINED_RENDER
             s.stagedFrames += s.frameTiming.geometryStageMs > 0;
@@ -1644,14 +1655,14 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
             if (done - s.statsStart >= std::chrono::seconds(5)) {
                 const double n = s.frames;
                 const auto& t = s.stageTotals;
-                char details[360];
+                char details[440];
                 std::snprintf(details, sizeof(details),
-                    " | %s | frame %.2f | prior wait %.2f | prep %.2f | world submit/end %.2f | overlay %.2f | resolve wait %.2f | HUD submit %.2f | display end %.2f | swap %.2f | opaque/eligible/model batches %.1f/%.1f/%.1f tris %.1f/%.1f/%.1f | covered %u/%u | prep zone %.2f | art %.2f | pack %.2f",
+                    " | %s | frame %.2f | prior wait %.2f | prep %.2f | world submit/end %.2f | overlay %.2f | resolve wait %.2f | HUD submit %.2f | display end %.2f | swap %.2f | opaque/eligible/model batches %.1f/%.1f/%.1f tris %.1f/%.1f/%.1f | covered %u/%u | prep zone %.2f | art %.2f | pack %.2f | fill %.2f",
                     s.useOpaque ? "opaque" : "baseline", t[8]/n,t[0]/n,t[1]/n,t[2]/n,
                     t[3]/n,t[4]/n,t[5]/n,t[6]/n,t[7]/n,
                     s.opaqueBatches/n,s.eligibleBatches/n,s.modelBatches/n,
                     s.opaqueTris/n,s.eligibleTris/n,s.modelTris/n,s.coveredFrames,s.frames,
-                    s.prepTotals[0]/n,s.prepTotals[1]/n,s.prepTotals[2]/n);
+                    s.prepTotals[0]/n,s.prepTotals[1]/n,s.prepTotals[2]/n,s.prepTotals[3]/n);
 #ifdef SK_VITA_GXM_COMBINED_RENDER
                 WriteRenderReport("GXM gameplay (ms/frame)", s.frames,
                                   t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7], details);
