@@ -272,6 +272,11 @@ struct State {
 #ifdef SK_VITA_GXM_STAGED_PACK
     bool fuseVertexPack = false;
     GeometryStaging staging;
+    // Why the last frame did or did not stage -- the only way to tell an
+    // uninstalled build from a rejected pack in the log.
+    unsigned packAttempts = 0, packStaged = 0;
+    double packPoolMs = 0;
+    const char* packReject = "-";
 #endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     bool useIndexedWorld = false;
@@ -591,6 +596,14 @@ bool Init() {
     // fallback on the shipping build's original one-thread pack.
     s.fuseVertexPack = !std::ifstream("ux0:/data/shadowkey/no-gxm-staged-pack").good();
     s.fastVertexPack = false;
+#ifdef SK_VITA_GXM_HD
+    // A startup marker: this line in the log says the binary has the staged
+    // pack at all, which the per-window line alone cannot tell from an older
+    // install.
+    WriteRenderReport("GXM staged vertex pack build", 0, 0,
+                      s.fuseVertexPack ? " | default on | BandPool pack"
+                                       : " | default off");
+#endif
 #endif
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
@@ -787,6 +800,7 @@ void SetFusedVertexPack(bool enabled) {
 
 void PrepareGeometry(const GpuFrame& frame) {
     if (!state || !state->fuseVertexPack) return;
+    ++state->packAttempts;
     const auto start = std::chrono::steady_clock::now();
     auto& stage = state->staging;
     stage.frame = nullptr;
@@ -795,7 +809,10 @@ void PrepareGeometry(const GpuFrame& frame) {
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     if (state->useIndexedWorld) bytesPerVertex += sizeof(uint16_t);
 #endif
-    if (vertexCount > (kPoolBytes - 1024) / bytesPerVertex) return;
+    if (vertexCount > (kPoolBytes - 1024) / bytesPerVertex) {
+        state->packReject = "oversize";
+        return;
+    }
     if (vertexCount > stage.capacity) {
 #ifdef SK_VITA_GXM_COMBINED_RENDER
         // Avoid retaining the previous zone's buffers while allocating larger ones.
@@ -804,10 +821,16 @@ void PrepareGeometry(const GpuFrame& frame) {
         stage.capacity = 0;
 #endif
         std::unique_ptr<Vertex[]> vertices(new (std::nothrow) Vertex[vertexCount]);
-        if (!vertices) return;
+        if (!vertices) {
+            state->packReject = "alloc";
+            return;
+        }
 #ifdef SK_VITA_GXM_INDEXED_WORLD
         std::unique_ptr<uint16_t[]> indices(new (std::nothrow) uint16_t[vertexCount]);
-        if (!indices) return;
+        if (!indices) {
+            state->packReject = "alloc";
+            return;
+        }
         stage.indices = std::move(indices);
 #endif
         stage.vertices = std::move(vertices);
@@ -895,6 +918,8 @@ void PrepareGeometry(const GpuFrame& frame) {
     stage.frame = &frame;
     stage.ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
+    state->packPoolMs += stage.ms;
+    state->packReject = "ok";
 }
 #endif  // SK_VITA_GXM_STAGED_PACK
 // The A/B hooks below read State members (`skipVegetation`, `frameTiming`)
@@ -973,8 +998,10 @@ bool Draw(const GpuFrame& frame) {
     bool staged = stage.frame == &frame;
     stage.frame = nullptr;
 #ifdef SK_VITA_GXM_INDEXED_WORLD
+    if (staged && stage.indexed != s.useIndexedWorld) s.packReject = "indexed";
     staged = staged && stage.indexed == s.useIndexedWorld;
 #endif
+    if (staged) ++s.packStaged;
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     s.frameTiming = {};
     if (staged) s.frameTiming.geometryStageMs = stage.ms;
@@ -1642,6 +1669,17 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
 #else
                 WriteRenderReport("GXM opaque A/B (ms/frame)", s.frames,
                                   t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7], details);
+#ifdef SK_VITA_GXM_STAGED_PACK
+                char packDetail[160];
+                std::snprintf(packDetail, sizeof(packDetail),
+                    " | fuse %s | staged %u/%u | pool %.2f ms/frame | last %s",
+                    s.fuseVertexPack ? "on" : "off", s.packStaged, s.packAttempts,
+                    s.packPoolMs / n, s.packReject);
+                WriteRenderReport("GXM staged vertex pack", s.frames, 0, packDetail);
+                s.packStaged = s.packAttempts = 0;
+                s.packPoolMs = 0;
+                s.packReject = "-";
+#endif
 #endif
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
                 const auto& vegetation = s.isolationTotals[0];
