@@ -5313,7 +5313,16 @@ int main(int argc, char** argv) {
     sk::WriteRenderReport("GXM probe culling mode", 0, 0,
                           cullProbeModels ? " | optimized" : " | reference");
 #elif defined(SK_VITA_GXM_OPAQUE_MODELS)
-    constexpr bool cullProbeModels = false;
+    // The shipping build gets the same model cull the A/B builds shipped:
+    // the probe only ever reads the centre column (ObjectProbeFrustum), so
+    // every model whose bounding sphere misses that strip is skipped before
+    // a single vertex is transformed. Off with the empty `no-gxm-probe-cull`
+    // file in the data root if it ever disagrees with the reference path.
+    const bool cullProbeModels =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-probe-cull").good();
+    constexpr bool verifyProbeModels = false;
+    sk::WriteRenderReport("GXM probe culling mode", 0, 0,
+                          cullProbeModels ? " | optimized" : " | reference");
 #endif
 #ifdef SK_VITA_GXM_SHARED_GEOMETRY
 #ifdef SK_VITA_GXM_COMBINED_RENDER
@@ -5863,7 +5872,13 @@ int main(int argc, char** argv) {
         // The probe pass projects shared camera-space data at its own size.
         const bool shareSceneGeometry = sceneLayout.wide() ? shareWideGeometry : originalTarget;
 #else
-        const bool shareSceneGeometry = originalTarget;
+        // A wide view shares as well, and without the A/B's extra checks. What
+        // is shared is the raw 140-degree raycast, which takes no aspect
+        // argument at all -- the ring and the view cone are re-derived at the
+        // pass's own size on top of it, exactly as the A/B path did at the
+        // original 460x544. So each pass draws the set it always drew, and the
+        // only thing it stops paying for is the second march.
+        const bool shareSceneGeometry = originalTarget || sceneLayout.wide();
 #endif
         auto* sharedGeometry = shareGxmGeometry && shareSceneGeometry &&
             fastGxmEnabled && stack.player().hurtTimer() <= 0 &&

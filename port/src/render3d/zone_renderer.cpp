@@ -2435,6 +2435,49 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             const Face& face = faces[faceIndex];
             const SurfaceRecord& sur = zone.surface(face.surIndex);
 
+            if (objectProbes) {
+                // The probe rasterizer writes one column only (kProbes clips
+                // every row to px == width/2), so a face clear of the camera's
+                // vertical centre plane by more than a pixel cannot change a
+                // probe depth or id -- and the probe pass walks every face of
+                // the zone once per tick, where the column holds a handful.
+                //
+                // The test is exact rather than heuristic: screen x minus the
+                // centre column is `right * focalX / forward`, clipping
+                // interpolates both terms along an edge, so the four corners
+                // bound every point the rasterizer can reach -- right is never
+                // below the smallest corner value, and forward never exceeds
+                // the distance to the farthest one (forward <= |p|, and the
+                // clipped p is a convex combination of corners, so |p| is at
+                // most the largest corner distance). Both are read from the
+                // world corners the loop below transforms anyway.
+                float rMin = 0.0f, rMax = 0.0f, d2Max = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    float worldX = face.corners[i].x * kTileScale;
+                    float worldY = face.corners[i].y * kTileScale;
+                    zone.ApplyCornerNudge(&worldX, &worldY);
+                    const float rx = worldX / kTileScale - camX;
+                    const float ry = worldY / kTileScale - camY;
+                    const float rz = face.corners[i].z / kTileScale - camZ;
+                    const float lateral = rx * sinYaw - ry * cosYaw;
+                    const float d2 = rx * rx + ry * ry + rz * rz;
+                    if (i == 0) {
+                        rMin = rMax = lateral;
+                        d2Max = d2;
+                    } else {
+                        rMin = std::min(rMin, lateral);
+                        rMax = std::max(rMax, lateral);
+                        d2Max = std::max(d2Max, d2);
+                    }
+                }
+                // Skip only with a full pixel of clearance, so the floor and
+                // ceil the rasterizer derives from sx cannot reach the column.
+                const float clearRight = rMin * focalX - 1.0f;
+                if (clearRight > 0.0f && clearRight * clearRight > d2Max) continue;
+                const float clearLeft = -rMax * focalX - 1.0f;
+                if (clearLeft > 0.0f && clearLeft * clearLeft > d2Max) continue;
+            }
+
             std::array<ViewVertex, 4> localVertices;
             auto& vv = record ? record->faceVertices[faceIndex] : localVertices;
             for (int i = 0; !reuseFaces && i < 4; ++i) {

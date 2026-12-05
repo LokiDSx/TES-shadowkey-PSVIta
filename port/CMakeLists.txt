@@ -541,6 +541,16 @@ if(VITA)
     endif()
     if(SK_VITA_VARIANT STREQUAL "gxm-hd-fast-lut-opaque")
       target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_OPAQUE_MODELS)
+      # The probe pass and the GPU frame drawn for the same tick then share
+      # one FramePreparation: the raw 140-degree raycast is marched once
+      # instead of twice, and the probe reuses the world's faces, camera-space
+      # vertices and resolved models on top of it (main.cpp decides per frame
+      # with the `no-gxm-shared-geometry` file in the data root as the off
+      # switch). The A/B builds define the same macro through their own path.
+      option(SK_VITA_GXM_SHARED_GEOMETRY "Share the world geometry with the probe pass" ON)
+      if(SK_VITA_GXM_SHARED_GEOMETRY)
+        target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_SHARED_GEOMETRY)
+      endif()
       option(SK_VITA_GXM_INDEXED_WORLD "Enable the GXM indexed staging comparison" OFF)
       if(SK_VITA_GXM_INDEXED_WORLD)
         target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_INDEXED_WORLD)
