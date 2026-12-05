@@ -348,8 +348,8 @@ const char* const* GlyphRows(char c) {
                                            "#...#", "#...#", "#...#"};  // П
     static const char* const kCyrEf[7] = {"..#..", ".###.", "#.#.#", "#####",
                                            "#.#.#", ".###.", "..#.."};  // Ф
-    static const char* const kCyrTse[7] = {"#####", "#...#", "#...#", "#...#",
-                                            "....#", "....#", "..###"};  // Ц
+    static const char* const kCyrTse[7] = {"#...#", "#...#", "#...#", "#...#",
+                                            "#...#", "#####", "...##"};  // Ц
     static const char* const kCyrChe[7] = {"#...#", "#...#", "#...#", "#####",
                                             "....#", "....#", "....#"};  // Ч
     static const char* const kCyrSha[7] = {"#.#.#", "#.#.#", "#.#.#", "#.#.#",
