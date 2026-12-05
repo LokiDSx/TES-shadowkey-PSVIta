@@ -2713,10 +2713,16 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         // sky really is drawn first (no depth, under everything), where the
         // software path draws it last into whatever is still empty (M123).
         const int threads = std::max(1, BandPool::Shared().threadCount());
+        // More, smaller chunks than one per thread: the ranges are split by
+        // count, not by cost, so a chunk whose 100 placements are all big
+        // models finishes long after its neighbours and the pool idles (the
+        // window's average concurrency sat at 2.6 of 4 threads). Two surface
+        // and four entity chunks per thread keep every job short enough for
+        // the tail of the Run to still have help.
         const size_t faceChunks =
-            std::min<size_t>(static_cast<size_t>(threads), std::max<size_t>(1, faces.size() / 64));
+            std::min<size_t>(static_cast<size_t>(threads) * 2, std::max<size_t>(1, faces.size() / 32));
         const size_t entityChunks =
-            models ? std::min<size_t>(static_cast<size_t>(threads) * 2,
+            models ? std::min<size_t>(static_cast<size_t>(threads) * 4,
                                       std::max<size_t>(1, entities.size() / 8))
                    : 0;
         const size_t chunkCount = faceChunks + entityChunks + 1;
@@ -2727,8 +2733,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             m_GpuWorkerZoneSerial = zoneSerial;
         }
         if (parts.size() < chunkCount) parts.resize(chunkCount);
-        // At most one surface chunk and two entity chunks per thread, plus the tail.
-        std::array<unsigned, BandPool::kMaxSharedThreads * 3 + 1> capacityGrowths;
+        std::array<unsigned, BandPool::kMaxSharedThreads * 6 + 1> capacityGrowths;
         // Everything up to here is the serial head: the visibility march, the
         // ring, TILE_CULL, CollectFaces and the model resolution above.
         const double serialMs = msSince(frameStart);

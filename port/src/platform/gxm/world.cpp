@@ -9,6 +9,17 @@
     defined(SK_VITA_GXM_OPAQUE_MODELS)
 #define SK_VITA_GXM_STAGED_PACK 1
 #endif
+// The direct pack: pack into the frame's own (already allocated) pool buffer
+// in one pass, on the workers, instead of staging the result on the heap and
+// copying it into video memory afterwards. The staging existed to pack ahead
+// of the frame's rendering wait -- and the wait measured at 0.03 ms, the GPU
+// finishes long before the CPU asks -- so all it bought was a second pass:
+// 17 ms of heap pack plus a 22 ms copy. Shipping only: the A/B builds keep
+// their staging comparison untouched.
+#if defined(SK_VITA_GXM_STAGED_PACK) && defined(SK_VITA_GXM_OPAQUE_MODELS) && \
+    !defined(SK_VITA_GXM_COMBINED_RENDER) && !defined(SK_VITA_GXM_AUTOTEST)
+#define SK_VITA_GXM_DIRECT_PACK 1
+#endif
 #ifdef SK_VITA_GXM_COMBINED_LUT
 #include "platform/gxm/surface_palette.h"
 #endif
@@ -923,6 +934,45 @@ void PrepareGeometry(const GpuFrame& frame) {
     state->packReject = "ok";
 }
 #endif  // SK_VITA_GXM_STAGED_PACK
+#ifdef SK_VITA_GXM_DIRECT_PACK
+// Pack the frame straight into `dest` -- the frame's own pool buffer, already
+// allocated below the wait -- on the pool's workers: one pass over the
+// vertices instead of a heap pack plus a copy into video memory. The jobs and
+// their packing are PrepareGeometry's, minus the staging buffer the copy
+// needed; the indexed path keeps its staging (the dedup compaction has to
+// know every shard's unique count before anything can be placed), so this is
+// only ever called with `useIndexedWorld` off.
+void PackInto(const GpuFrame& frame, Vertex* dest) {
+    if (!state || !dest) return;
+    auto& stage = state->staging;
+    ++state->packAttempts;
+    const auto start = std::chrono::steady_clock::now();
+    constexpr unsigned kJobVertexLimit = 1536;  // Keep every job triangle aligned.
+    stage.jobs.clear();
+    for (const auto& batch : frame.batches) {
+        const VertexPackBatch pack(batch);
+        const unsigned end = batch.firstVertex + batch.vertexCount;
+        for (unsigned first = batch.firstVertex; first < end; first += kJobVertexLimit)
+            stage.jobs.push_back({first, std::min(kJobVertexLimit, end - first), pack});
+    }
+    const float width = static_cast<float>(frame.width);
+    const float height = static_cast<float>(frame.height);
+    BandPool::Shared().Run(static_cast<int>(stage.jobs.size()), [&](int i) {
+        const auto& job = stage.jobs[i];
+        const auto* source = frame.vertices.data() + job.first;
+        Vertex* out = dest + job.first;
+        for (unsigned j = 0; j < job.count; ++j)
+            job.pack.Pack(out[j], source[j], width, height);
+    });
+    state->packPoolMs += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+    state->packReject = "direct";
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+    state->geometryStats.vertices = static_cast<unsigned>(frame.vertices.size());
+    state->geometryStats.bytes = static_cast<unsigned>(frame.vertices.size() * sizeof(Vertex));
+#endif
+}
+#endif  // SK_VITA_GXM_DIRECT_PACK
 // The A/B hooks below read State members (`skipVegetation`, `frameTiming`)
 // that only the A/B builds declare, so they keep their own guard.
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
@@ -990,19 +1040,34 @@ bool Draw(const GpuFrame& frame) {
     }
 #endif
 #if defined(SK_VITA_GXM_STAGED_PACK)
-    // Ahead of the wait below: the pack itself is the expensive serial part
-    // of this frame's submission, and on the pool it is a quarter of the
-    // time. If it cannot stage (allocation, an oversized frame), `staged`
-    // stays false and Draw packs on this thread exactly as before.
-    PrepareGeometry(frame);
+    // The shipping build packs straight into the pool below -- one pass, no
+    // staging -- and only falls back to the staging comparison when the frame
+    // is indexed (the dedup compaction needs the scratch buffer first) or when
+    // the empty `no-gxm-staged-pack` file says so. If a frame cannot stage
+    // (allocation, an oversized frame), `staged` stays false and Draw packs
+    // on this thread exactly as before.
     auto& stage = s.staging;
-    bool staged = stage.frame == &frame;
-    stage.frame = nullptr;
+    bool staged = false;
+    bool directPack = false;
+#ifdef SK_VITA_GXM_DIRECT_PACK
+    directPack = s.fuseVertexPack;
 #ifdef SK_VITA_GXM_INDEXED_WORLD
-    if (staged && stage.indexed != s.useIndexedWorld) s.packReject = "indexed";
-    staged = staged && stage.indexed == s.useIndexedWorld;
+    directPack = directPack && !s.useIndexedWorld;
 #endif
-    if (staged) ++s.packStaged;
+#endif
+    if (directPack) {
+        stage.frame = nullptr;
+        ++s.packStaged;
+    } else {
+        PrepareGeometry(frame);
+        staged = stage.frame == &frame;
+        stage.frame = nullptr;
+#ifdef SK_VITA_GXM_INDEXED_WORLD
+        if (staged && stage.indexed != s.useIndexedWorld) s.packReject = "indexed";
+        staged = staged && stage.indexed == s.useIndexedWorld;
+#endif
+        if (staged) ++s.packStaged;
+    }
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     s.frameTiming = {};
     if (staged) s.frameTiming.geometryStageMs = stage.ms;
@@ -1138,6 +1203,11 @@ bool Draw(const GpuFrame& frame) {
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER) || \
     defined(SK_VITA_GXM_OPAQUE_MODELS)
     const auto fillStart = State::OpaqueClock::now();
+#endif
+#ifdef SK_VITA_GXM_DIRECT_PACK
+    if (directPack) {
+        PackInto(frame, vertices);
+    } else
 #endif
 #ifdef SK_VITA_GXM_STAGED_PACK
     if (staged) {
