@@ -112,7 +112,7 @@ constexpr int kRendererOptionCount = static_cast<int>(sizeof(kRenderers) / sizeo
 struct PcSettings {
     int resolutionIndex = 0;  // into kResolutionScales; 0 = Original
     int frameRateIndex = 0;   // into kFrameRates; 0 = Original
-    int aspectIndex = 0;      // into kAspectRatios; 0 = Original (M120)
+    int aspectIndex = 1;      // into kAspectRatios; 1 = Auto (a clean install fills the screen)
     int fogIndex = 0;         // into kFogDensities; 0 = Original (M123)
     int mouseLookIndex = 0;   // into kMouseLookSensitivities; 0 = 100% (M125)
     int rendererIndex = 0;    // into kRenderers; 0 = Original, software (M129)

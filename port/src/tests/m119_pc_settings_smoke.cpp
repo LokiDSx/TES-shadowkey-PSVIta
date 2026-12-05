@@ -1,8 +1,9 @@
 // M119 smoke test: the PC-only display settings (Resolution, Frame Rate,
 // and M120's Aspect Ratio) and controller support.
 //
-//   1. The settings model: defaults are Original, the option lists wrap,
-//      the file round-trips by value, Auto follows the window.
+//   1. The settings model: a first run is Original (the Aspect Ratio is
+//      Auto), the option lists wrap, the file round-trips by value, Auto
+//      follows the window.
 //   2. The Options screen, through the real options.s: the three rows take
 //      the places of the three blank spacers (M120: the top one moved down
 //      under the sliders), every row from Select Language down keeps its
@@ -89,12 +90,13 @@ int main(int argc, char** argv) {
     // ---------------------------------------------------------------
     {
         sk::PcSettingsStore store;
-        Check(store.settings().originalResolution() && store.settings().originalFrameRate(),
-              "a first run is Original / Original");
+        Check(store.settings().originalResolution() && store.settings().originalFrameRate() &&
+                  store.settings().aspect() == sk::kAspectAuto,
+              "a first run is Original / Original / Auto");
         Check(store.RowText(0, 0) == "Resolution: Original" &&
-                  store.RowText(1, 0) == "Aspect Ratio: Original" &&
+                  store.RowText(1, 0) == "Aspect Ratio: Auto" &&
                   store.RowText(2, 0) == "Frame Rate: Original",
-              "and reads \"Resolution: Original\", \"Aspect Ratio: Original\", "
+              "and reads \"Resolution: Original\", \"Aspect Ratio: Auto\", "
               "\"Frame Rate: Original\"");
         store.Cycle(0, 1);
         Check(store.settings().resolutionScale() == sk::kResolutionAuto &&
@@ -114,11 +116,11 @@ int main(int argc, char** argv) {
         Check(store.RowText(2, 0) == "Frame Rate: Unlimited",
               "and wraps backwards past Original to Unlimited");
         store.Cycle(1, 1);
-        Check(store.settings().aspect() == sk::kAspectAuto && store.RowText(1, 0) == "Aspect Ratio: Auto",
-              "Aspect Ratio steps Original -> Auto");
-        store.Cycle(1, 3);
+        Check(store.settings().aspect() == 403 && store.RowText(1, 0) == "Aspect Ratio: 4:3",
+              "Aspect Ratio steps Auto -> 4:3");
+        store.Cycle(1, 2);
         Check(store.settings().aspect() == 1609 && store.RowText(1, 0) == "Aspect Ratio: 16:9",
-              "-> 4:3 -> 16:10 -> 16:9");
+              "-> 16:10 -> 16:9");
         store.Cycle(1, 2);
         Check(store.settings().originalAspect(), "-> 21:9 -> and wraps to Original");
 
@@ -134,7 +136,7 @@ int main(int argc, char** argv) {
         sk::PcSettingsStore writer(path);
         writer.Cycle(0, 3);  // 3x
         writer.Cycle(2, 7);  // 165
-        writer.Cycle(1, 5);  // 21:9
+        writer.Cycle(1, 4);  // 21:9 (from the Auto default)
         sk::PcSettingsStore reader(path);
         Check(reader.Load() && reader.settings().resolutionScale() == 3 &&
                   reader.settings().frameRate() == 165 && reader.settings().aspect() == 2109,
@@ -145,7 +147,8 @@ int main(int argc, char** argv) {
         }
         sk::PcSettingsStore tolerant(path);
         Check(tolerant.Load() && tolerant.settings().frameRate() == 144 &&
-                  tolerant.settings().originalResolution() && tolerant.settings().originalAspect(),
+                  tolerant.settings().originalResolution() &&
+                  tolerant.settings().aspect() == sk::kAspectAuto,
               "unknown keys and values that are not an option are ignored");
         sk::PcSettingsStore missing("port/build/m119_no_such_file.cfg");
         Check(!missing.Load() && missing.settings().originalFrameRate(),
@@ -328,7 +331,7 @@ int main(int argc, char** argv) {
         const int resRow = 2, aspectRow = 3, rateRow = 4, fogRow = 5, mouseRow = 6,
                   rendererRow = 7;
         Check(RowLabel(page[resRow], strings) == "Resolution: Original" &&
-                  RowLabel(page[aspectRow], strings) == "Aspect Ratio: Original" &&
+                  RowLabel(page[aspectRow], strings) == "Aspect Ratio: Auto" &&
                   RowLabel(page[rateRow], strings) == "Frame Rate: Original" &&
                   RowLabel(page[fogRow], strings) == "Fog: Original" &&
                   RowLabel(page[mouseRow], strings) == "Mouse Look: 100%" &&
@@ -346,11 +349,10 @@ int main(int argc, char** argv) {
         options->CycleSelectedCombo(-1);
         Check(store.settings().originalResolution(), "Left steps it back");
         options->MoveSelection(1);
-        options->CycleSelectedCombo(1);
         options->CycleSelectedCombo(3);
         Check(store.settings().aspect() == 1609 &&
                   RowLabel(options->rows()[aspectRow], strings) == "Aspect Ratio: 16:9",
-              "Down, Right x4: Aspect Ratio 16:9");
+              "Down, Right x3: Aspect Ratio 16:9");
         options->MoveSelection(1);
         options->CycleSelectedCombo(1);
         options->CycleSelectedCombo(1);
