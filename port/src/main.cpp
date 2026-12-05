@@ -5355,6 +5355,11 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
         double probeMs = 0.0;
         double probeTraversalMs = 0.0;
+        double recordMs = 0.0;
+        double recordHeadMs = 0.0;
+        double recordTailMs = 0.0;
+        double recordFaces = 0.0;
+        double recordEntities = 0.0;
 #endif
 #ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
         unsigned workerCapacityGrowths = 0;
@@ -5828,6 +5833,9 @@ int main(int argc, char** argv) {
 #endif
 #ifdef SK_VITA_GXM_FAST
         auto geometryReady = gxmStart;
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        sk::ZoneRenderer::Timings recordTimings{};
+#endif
 #endif
 #else
         sk::D3D11Renderer* gpu = window.gpu();
@@ -5906,6 +5914,12 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_GXM
 #ifdef SK_VITA_GXM_FAST
             geometryReady = std::chrono::steady_clock::now();
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+            // The record's own three-way split, read before anything else can
+            // overwrite the renderer's timings (the probe pass runs next, and
+            // the software underlay after it would).
+            recordTimings = zoneRenderer.lastTimings();
+#endif
 #endif
             if (!sk::gxm::Draw(gpuFrame)) {
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
@@ -6130,6 +6144,11 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
             windowStats.probeMs += probeMs;
             windowStats.probeTraversalMs += probeTraversalMs;
+            windowStats.recordMs += recordTimings.recordMs;
+            windowStats.recordHeadMs += recordTimings.serialMs;
+            windowStats.recordTailMs += recordTimings.mergeMs;
+            windowStats.recordFaces += recordTimings.faceCount;
+            windowStats.recordEntities += recordTimings.entityCount;
 #endif
             const auto duration = presentDone - windowStats.since;
             if (duration >= std::chrono::seconds(5)) {
@@ -6171,6 +6190,15 @@ int main(int argc, char** argv) {
                     windowStats.probeTraversalMs / n, windowStats.pickPasses);
                 sk::WriteRenderReport("GXM Fast probe split (ms/frame)", windowStats.frames,
                                       ms[2], detail);
+                std::snprintf(detail, sizeof(detail),
+                    " | record %.2f | head %.2f | chunks %.2f | tail %.2f | faces %.0f | entities %.0f",
+                    windowStats.recordMs / n, windowStats.recordHeadMs / n,
+                    (windowStats.recordMs - windowStats.recordHeadMs -
+                     windowStats.recordTailMs) / n,
+                    windowStats.recordTailMs / n, windowStats.recordFaces / n,
+                    windowStats.recordEntities / n);
+                sk::WriteRenderReport("GXM record split (ms/frame)", windowStats.frames,
+                                      windowStats.recordMs, detail);
 #endif
                 windowStats = {};
             }

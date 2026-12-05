@@ -586,6 +586,14 @@ public:
         // `recordMs - serialMs` is the half the threads actually split, and
         // only a banded frame sets it at all.
         double serialMs = 0.0;
+        // The card frame's own serial tail: after the pool has recorded every
+        // chunk, their vertices and batches are stitched into one frame in
+        // chunk order, which is one thread's memcpy, and the empty chunks are
+        // then walked again to keep their storage. Together with `serialMs`
+        // it splits `recordMs` into head (raycast, ring, CollectFaces),
+        // middle (the pool's transform/clip/project chunks) and tail (the
+        // stitch), so a slow record says which of the three it was.
+        double mergeMs = 0.0;
         // M141: the frame's triangle load -- the faces and entities the
         // passes walked, and the primitives the chunks recorded for the bands
         // to replay. `commandCount` is 0 on a one-pass frame, which records

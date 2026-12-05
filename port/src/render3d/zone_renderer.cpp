@@ -2729,6 +2729,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         if (parts.size() < chunkCount) parts.resize(chunkCount);
         // At most one surface chunk and two entity chunks per thread, plus the tail.
         std::array<unsigned, BandPool::kMaxSharedThreads * 3 + 1> capacityGrowths;
+        // Everything up to here is the serial head: the visibility march, the
+        // ring, TILE_CULL, CollectFaces and the model resolution above.
+        const double serialMs = msSince(frameStart);
         BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
             const size_t i = static_cast<size_t>(c);
             GpuFrame& part = parts[i];
@@ -2750,6 +2753,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                                  static_cast<unsigned>(part.batches.capacity() > batchCapacity);
         });
         size_t total = 0;
+        const auto mergeStart = Clock::now();
         for (size_t i = 0; i < chunkCount; ++i) {
             total += parts[i].vertices.size();
             m_GpuWorkerCapacityGrowths += capacityGrowths[i];
@@ -2808,6 +2812,10 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 m_GpuDistantModels.push_back(DistantGpuModel{i, auditedVertexCounts[i]});
         }
         m_Timings = Timings{msSince(frameStart), 0.0};
+        m_Timings.serialMs = serialMs;
+        m_Timings.mergeMs = msSince(mergeStart);
+        m_Timings.faceCount = static_cast<int>(faces.size());
+        m_Timings.entityCount = static_cast<int>(entities.size());
         return;
     }
     if (objectProbes) {
