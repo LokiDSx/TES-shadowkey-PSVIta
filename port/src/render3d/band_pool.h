@@ -7,6 +7,11 @@
 #include <thread>
 #include <vector>
 
+#ifdef __vita__
+#include <psp2/kernel/cpu.h>       // SCE_KERNEL_CPU_MASK_SYSTEM
+#include <psp2/kernel/threadmgr.h>  // sceKernelGetThreadId, affinity change
+#endif
+
 namespace sk {
 
 // M119: a fixed set of worker threads that run one job over `count` indices
@@ -21,7 +26,12 @@ public:
     static constexpr int kMaxSharedThreads = 16;
 
     explicit BandPool(int workers) {
-        for (int i = 0; i < workers; ++i) threads_.emplace_back([this] { WorkerLoop(); });
+        for (int i = 0; i < workers; ++i) {
+            // The first worker asks for the Vita's system-reserved fourth
+            // core; see WorkerLoop for why a failure is harmless.
+            const bool tryFourthCore = (i == 0);
+            threads_.emplace_back([this, tryFourthCore] { WorkerLoop(tryFourthCore); });
+        }
     }
     ~BandPool() {
         {
@@ -82,7 +92,17 @@ private:
         }
     }
 
-    void WorkerLoop() {
+    void WorkerLoop(bool tryFourthCore) {
+#ifdef __vita__
+        // CapUnlocker (when installed under *KERNEL) lifts the ban on the
+        // system-reserved fourth core; without the plugin this call fails
+        // with an illegal-affinity error and the thread stays on the user
+        // cores, so a machine without it behaves exactly as before.
+        if (tryFourthCore) {
+            sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(),
+                                                 SCE_KERNEL_CPU_MASK_SYSTEM);
+        }
+#endif
         unsigned long long seen = 0;
         for (;;) {
             {

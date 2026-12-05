@@ -260,6 +260,12 @@ add_library(sk_render3d STATIC
 )
 target_include_directories(sk_render3d PUBLIC src)
 target_link_libraries(sk_render3d PUBLIC sk_world)
+# The view-cone tile cull (over M139/M140's ring of tiles around the
+# camera) is part of the renderer everywhere. It first shipped behind the
+# `cull` variant and the GXM gameplay build never picked it up, so a wide
+# view transformed, clipped and pushed every ring tile whole -- the tens of
+# thousands of polygons a big room costs.
+target_compile_definitions(sk_render3d PRIVATE SK_VITA_TILE_CULL)
 
 # --- M68: the developer debug suite (console, stat overlay, instrumentation) ---
 #
@@ -496,7 +502,6 @@ if(VITA)
     set(vita_id SKVM00013)
     set(vita_name "Shadowkey Software Tuned")
   elseif(SK_VITA_VARIANT STREQUAL "cull")
-    target_compile_definitions(sk_render3d PRIVATE SK_VITA_TILE_CULL)
     target_compile_definitions(shadowkey_port PRIVATE SK_VITA_RENDER_REPORT)
     target_sources(shadowkey_port PRIVATE src/platform/sdl/render_report.cpp)
     target_link_libraries(shadowkey_port PRIVATE SceIofilemgr_stub)
