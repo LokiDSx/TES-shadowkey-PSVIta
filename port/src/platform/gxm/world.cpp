@@ -1,10 +1,20 @@
 #include "platform/gxm/world.h"
+// The staged vertex pack: `PrepareGeometry` runs the pack on the worker pool
+// at the top of Draw -- ahead of the frame's wait for the previous one -- and
+// Draw then copies the result into the pool in one pass. The A/B builds have
+// always had it; the shipping build has it now too. The empty
+// `no-gxm-staged-pack` file in the data root puts the shipping build back on
+// its old one-thread pack.
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER) || \
+    defined(SK_VITA_GXM_OPAQUE_MODELS)
+#define SK_VITA_GXM_STAGED_PACK 1
+#endif
 #ifdef SK_VITA_GXM_COMBINED_LUT
 #include "platform/gxm/surface_palette.h"
 #endif
 #include "assets/sprite_archive.h"
 #include "graphics/viewport.h"
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_STAGED_PACK
 #include "render3d/band_pool.h"
 #endif
 #include "render3d/zone_renderer.h"
@@ -163,7 +173,7 @@ struct VertexPackBatch {
     bool model = false, sprite = false;
     bool smoothHaze;
 };
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_STAGED_PACK
 struct GeometryStaging {
     struct Job {
         unsigned first, count;
@@ -259,7 +269,7 @@ struct State {
     uint64_t cutoutUvBatchTotal = 0;
     uint64_t cutoutUvTriangleTotal = 0;
 #endif
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_STAGED_PACK
     bool fuseVertexPack = false;
     GeometryStaging staging;
 #endif
@@ -574,6 +584,14 @@ bool Init() {
     s.useIndexedWorld = std::ifstream("ux0:/data/shadowkey/gxm-indexed-world").good();
 #endif
 #endif
+#if defined(SK_VITA_GXM_STAGED_PACK) && defined(SK_VITA_GXM_OPAQUE_MODELS) && \
+    !defined(SK_VITA_GXM_COMBINED_RENDER) && !defined(SK_VITA_GXM_AUTOTEST)
+    // Pack on the pool, like the A/B builds always did. Off with the empty
+    // `no-gxm-staged-pack` file in the data root, which also leaves the
+    // fallback on the shipping build's original one-thread pack.
+    s.fuseVertexPack = !std::ifstream("ux0:/data/shadowkey/no-gxm-staged-pack").good();
+    s.fastVertexPack = false;
+#endif
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
     SceGxmVertexAttribute attrs[4]{};
@@ -756,7 +774,7 @@ StateCacheStats LastStateCacheStats() {
     return state ? state->stateCacheStats : StateCacheStats{};
 }
 #endif
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_STAGED_PACK
 void SetFastVertexPack(bool enabled) {
     if (state) state->fastVertexPack = enabled;
 }
@@ -878,6 +896,10 @@ void PrepareGeometry(const GpuFrame& frame) {
     stage.ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
 }
+#endif  // SK_VITA_GXM_STAGED_PACK
+// The A/B hooks below read State members (`skipVegetation`, `frameTiming`)
+// that only the A/B builds declare, so they keep their own guard.
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
 void SetSkipVegetation(bool enabled) {
     if (state) state->skipVegetation = enabled;
 }
@@ -940,17 +962,23 @@ bool Draw(const GpuFrame& frame) {
             WriteRenderReport("GXM draw zone scratch release", 0, 0, detail);
         }
     }
-    PrepareGeometry(frame);
 #endif
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
-    s.frameTiming = {};
+#if defined(SK_VITA_GXM_STAGED_PACK)
+    // Ahead of the wait below: the pack itself is the expensive serial part
+    // of this frame's submission, and on the pool it is a quarter of the
+    // time. If it cannot stage (allocation, an oversized frame), `staged`
+    // stays false and Draw packs on this thread exactly as before.
+    PrepareGeometry(frame);
     auto& stage = s.staging;
     bool staged = stage.frame == &frame;
     stage.frame = nullptr;
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     staged = staged && stage.indexed == s.useIndexedWorld;
 #endif
+#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+    s.frameTiming = {};
     if (staged) s.frameTiming.geometryStageMs = stage.ms;
+#endif
 #endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     s.geometryStats = {};
@@ -1079,7 +1107,7 @@ bool Draw(const GpuFrame& frame) {
 #endif
         }
     };
-#if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
+#ifdef SK_VITA_GXM_STAGED_PACK
     if (staged) {
 #ifdef SK_VITA_GXM_INDEXED_WORLD
         if (s.useIndexedWorld) {
