@@ -75,6 +75,13 @@ struct GpuFrame {
     // Optional diagnostics indexed by the input entity. Batch boundaries are unchanged.
     std::vector<GpuModelSpan>* modelSpans = nullptr;
     int width = 0, height = 0;  // the target the vertices were projected for
+    // The focal length that projection used, in target pixels --
+    // zone_renderer computes it as (height * 0.5) / tan(fovY * 0.5) and
+    // focalX always equals focalY. RenderGpu records it here so the GXM
+    // backend can hand it back to world_v.cg when SK_VITA_GXM_VS_TRANSFORM
+    // projects vertices in the vertex shader (the fullscreen clear solves
+    // its corners from it too).
+    float focalX = 0, focalY = 0;
     const Zone* zone = nullptr;
     uint16_t background565 = 0;  // the flat fill under a zone with no sky
     std::vector<GpuVertex> vertices;

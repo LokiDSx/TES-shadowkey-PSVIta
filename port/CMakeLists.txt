@@ -488,6 +488,16 @@ if(VITA)
     set(SK_VITA_GXM_PACK_FOLIAGE_AB ON)
   endif()
   option(SK_VITA_GXM_PACK_FOLIAGE_AB "Build the vertex packing and foliage benchmark" OFF)
+  # The vertex-shader projection spike. With this on, a GpuFrame carries
+  # view-space right/up and raw u/v (zone_renderer's TriangleSink::
+  # gpuViewSpace), world.cpp's Pack stops mapping to the screen, and
+  # world_v.cg projects with six per-frame uniforms instead. Off by
+  # default: without it every path compiles exactly as before.
+  option(SK_VITA_GXM_VS_TRANSFORM "Project GXM vertices in the vertex shader" OFF)
+  if(SK_VITA_GXM_VS_TRANSFORM)
+    target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_VS_TRANSFORM)
+    target_compile_definitions(sk_render3d PRIVATE SK_VITA_GXM_VS_TRANSFORM)
+  endif()
   if(SK_VITA_VARIANT STREQUAL "original-model-cache")
     target_compile_definitions(sk_render3d PRIVATE SK_VITA_CPU_MODEL_CACHE)
     set(vita_id SKVM00001)

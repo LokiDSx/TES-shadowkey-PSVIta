@@ -521,6 +521,14 @@ struct ProjectedVertex {
     // Interpolated affinely in screen space, exactly like `light`.
     float fog = 0;
     float depthWorld = 0;  // view-forward distance, raw world units
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // The vertex-shader projection spike: view-space right/up, filled
+    // instead of sx/sy when the sink feeds a GpuFrame (TriangleSink::
+    // gpuViewSpace). u/v then stay in raw texel units as well, for the
+    // shader to perspective-divide. sx/sy are simply never computed on
+    // that path, so no screen mapping happens on the CPU at all.
+    float right = 0, up = 0;
+#endif
 };
 
 // M89: the per-vertex fog scalar and the level its top nibble encodes.
@@ -1187,6 +1195,12 @@ struct BillboardQuad {
     const Sprite* sprite;
     float x0, x1, y0, y1, spanX, spanY, invW;
     int blendMode, level;
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // View-space anchor and half extents for the vertex-shader projection
+    // (the screen-space corners above still drive the near cull and the
+    // software blit, which need them).
+    float right = 0, up = 0, halfW = 0, halfH = 0;
+#endif
 };
 
 // M119: the second half of the billboard blit -- everything after the quad
@@ -1312,6 +1326,14 @@ public:
 
     uint32_t gpuVertexCount() const { return static_cast<uint32_t>(gpu_->vertices.size()); }
 
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // True when this sink fills a GpuFrame for the vertex-shader
+    // projection: vertices then keep view-space right/up and raw u/v for
+    // world_v.cg to project. Software and probe sinks -- anything that
+    // rasterizes the ProjectedVertex itself -- always answer false.
+    bool gpuViewSpace() const { return gpu_ != nullptr; }
+#endif
+
     int width() const { return width_; }
     int height() const { return height_; }
 
@@ -1426,15 +1448,28 @@ public:
             batch.sprite = q.sprite;
             batch.blendMode = q.blendMode;
             batch.blendLevel = q.level;
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+            // View-space corners: right +- halfW, and up .. up + 2*halfH
+            // (the top edge the screen y0 was solved from). Index 0 of ys
+            // is that top edge, the same corner q.y0 names in screen space.
+            const float xs[2] = {q.right - q.halfW, q.right + q.halfW};
+            const float ys[2] = {q.up + 2.0f * q.halfH, q.up};
+#else
             const float xs[2] = {q.x0, q.x1}, ys[2] = {q.y0, q.y1};
+#endif
             constexpr int kCorners[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
             for (const auto& corner : kCorners) {
                 GpuVertex v;
                 v.x = xs[corner[0]];
                 v.y = ys[corner[1]];
                 v.invW = q.invW;
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+                v.uOverW = static_cast<float>(corner[0]);
+                v.vOverW = static_cast<float>(corner[1]);
+#else
                 v.uOverW = static_cast<float>(corner[0]) * q.invW;
                 v.vOverW = static_cast<float>(corner[1]) * q.invW;
+#endif
                 gpu_->vertices.push_back(v);
             }
             batch.vertexCount = 6;
@@ -1525,11 +1560,22 @@ private:
 
     void GpuEmit(GpuBatch& batch, const ProjectedVertex& p, uint32_t params) {
         GpuVertex v;
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+        // Only a GpuFrame sink reaches GpuEmit, and under the spike that
+        // frame wants view space: right, up, raw u/v. world.cpp's Pack
+        // hands those to world_v.cg, which does the screen mapping.
+        v.x = p.right;
+        v.y = p.up;
+        v.invW = p.invW;
+        v.uOverW = p.u;
+        v.vOverW = p.v;
+#else
         v.x = p.sx;
         v.y = p.sy;
         v.invW = p.invW;
         v.uOverW = p.u;
         v.vOverW = p.v;
+#endif
         v.light = p.light;
         v.fog = p.fog;
         v.params = params;
@@ -1727,13 +1773,26 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
     const auto project = [&](const ViewVertex& in) {
         ProjectedVertex out;
         out.invW = 1.0f / in.forward;
-        out.sx = centerX + in.right * focalX * out.invW;
-        out.sy = centerY - in.up * focalY * out.invW;
         out.depthWorld = in.forward * kTileScale;
-        out.u = in.u * out.invW;
-        out.v = in.v * out.invW;
         out.light = in.light;
         out.fog = FogScalar(out.depthWorld, fogPercent);
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+        if (sink.gpuViewSpace()) {
+            // The vertex shader maps to the screen; u/v stay raw texel
+            // units for its perspective divide, exactly what Pack used to
+            // receive pre-divided. sx/sy are not computed at all, which
+            // is where this path's share of `model body` goes.
+            out.right = in.right;
+            out.up = in.up;
+            out.u = in.u;
+            out.v = in.v;
+            return out;
+        }
+#endif
+        out.sx = centerX + in.right * focalX * out.invW;
+        out.sy = centerY - in.up * focalY * out.invW;
+        out.u = in.u * out.invW;
+        out.v = in.v * out.invW;
         return out;
     };
 
@@ -1834,8 +1893,17 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         if (allInFront) {
             for (int i = 0; i < 3; ++i) {
                 cachedTriangle[i] = cache[vertexIndices[i]].screen;
-                cachedTriangle[i].u = vv3[i].u * cachedTriangle[i].invW;
-                cachedTriangle[i].v = vv3[i].v * cachedTriangle[i].invW;
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+                if (sink.gpuViewSpace()) {
+                    // Raw texel units again; the vertex shader divides.
+                    cachedTriangle[i].u = vv3[i].u;
+                    cachedTriangle[i].v = vv3[i].v;
+                } else
+#endif
+                {
+                    cachedTriangle[i].u = vv3[i].u * cachedTriangle[i].invW;
+                    cachedTriangle[i].v = vv3[i].v * cachedTriangle[i].invW;
+                }
             }
             sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
                                skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
@@ -1914,7 +1982,16 @@ void SubmitBillboard(TriangleSink& sink,
     const float spanX = x1 - x0, spanY = y1 - y0;
     if (spanX <= 0.0f || spanY <= 0.0f) return;
 
-    sink.Billboard(BillboardQuad{sprite, x0, x1, y0, y1, spanX, spanY, invW, blendMode, level});
+    BillboardQuad quad{sprite, x0, x1, y0, y1, spanX, spanY, invW, blendMode, level};
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // The vertex shader projects these back to exactly x0/x1/y0/y1: the
+    // bottom edge sits at view-up `up`, the top at `up + 2*halfH`.
+    quad.right = right;
+    quad.up = up;
+    quad.halfW = halfW;
+    quad.halfH = halfH;
+#endif
+    sink.Billboard(quad);
 }
 
 }  // namespace
@@ -1990,6 +2067,12 @@ void ZoneRenderer::RenderGpu(GpuFrame& frame, int width, int height, const Zone&
     frame.Clear();
     frame.width = width;
     frame.height = height;
+    // The same expression RenderInternal projects with (its `focalY`,
+    // where focalX always equals focalY), recorded for the backend:
+    // SK_VITA_GXM_VS_TRANSFORM needs it back to feed world_v.cg's
+    // uniforms and to solve the fullscreen clear's corners.
+    frame.focalX = (height * 0.5f) / std::tan(camera.fovY * 0.5f);
+    frame.focalY = frame.focalX;
     frame.zone = &zone;
     frame.background565 = kBackgroundFill;
     if (width <= 0 || height <= 0) return;
@@ -2599,13 +2682,23 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 ProjectedVertex pv[4];
                 for (int i = 0; i < clippedCount; ++i) {
                     pv[i].invW = 1.0f / clipped[i].forward;
-                    pv[i].sx = targetWidth * 0.5f + clipped[i].right * focalX * pv[i].invW;
-                    pv[i].sy = targetHeight * 0.5f - clipped[i].up * focalY * pv[i].invW;
                     pv[i].depthWorld = clipped[i].forward * kTileScale;
-                    pv[i].u = clipped[i].u * pv[i].invW;
-                    pv[i].v = clipped[i].v * pv[i].invW;
                     pv[i].light = clipped[i].light;
                     pv[i].fog = FogScalar(pv[i].depthWorld, fogPercent);  // M89, M123
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+                    if (sink.gpuViewSpace()) {
+                        // View space for the vertex shader; u/v raw.
+                        pv[i].right = clipped[i].right;
+                        pv[i].up = clipped[i].up;
+                        pv[i].u = clipped[i].u;
+                        pv[i].v = clipped[i].v;
+                        continue;
+                    }
+#endif
+                    pv[i].sx = targetWidth * 0.5f + clipped[i].right * focalX * pv[i].invW;
+                    pv[i].sy = targetHeight * 0.5f - clipped[i].up * focalY * pv[i].invW;
+                    pv[i].u = clipped[i].u * pv[i].invW;
+                    pv[i].v = clipped[i].v * pv[i].invW;
                 }
                 for (int i = 1; i + 1 < clippedCount; ++i) {
                     sink.Surface(pv[0], pv[i], pv[i + 1], zone, sur.textureIndex, face.hueGroup);

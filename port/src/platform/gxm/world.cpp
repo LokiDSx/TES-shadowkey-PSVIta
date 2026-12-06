@@ -138,12 +138,39 @@ float ModelMaterialKind(const GpuBatch& batch) {
     return SmoothSkyEnabled() ? 2.25f : 2.0f;
 }
 
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+// Indices into State::vsUniform -- the six scalars world_v.cg projects
+// with: screen center, 2/size and the focal length from GpuFrame.
+enum : int {
+    kVsUniformCenterX,
+    kVsUniformCenterY,
+    kVsUniformScaleX,
+    kVsUniformScaleY,
+    kVsUniformFocalX,
+    kVsUniformFocalY,
+    kVsUniformCount
+};
+#endif
+
 Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) {
     const unsigned slot = v.params & 255;
-    Vertex out{{2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
-               {v.uOverW, v.vOverW, v.invW},
-               {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
-               {v.light, PackFog(v.fog, SmoothHazeEnabled()), float((v.params>>8)&3), float(b.flashLevel)}};
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    (void)width;
+    (void)height;
+#endif
+    Vertex out{
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+        // View-space raw (see GpuFrame): right, up, invW, packed depth.
+        // world_v.cg maps this to clip space; u/v stay raw for the
+        // shader's perspective divide. The depth slot keeps invW * 0.018
+        // so the hardware depth test is bit-for-bit what it was.
+        {v.x, v.y, v.invW, v.invW * 0.018f},
+#else
+        {2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
+#endif
+        {v.uOverW, v.vOverW, v.invW},
+        {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
+        {v.light, PackFog(v.fog, SmoothHazeEnabled()), float((v.params>>8)&3), float(b.flashLevel)}};
     if (b.model) {
         out.material[0] = ModelMaterialKind(b);
         out.material[1] = float(b.model->width);
@@ -172,12 +199,22 @@ struct VertexPackBatch {
 
     void Pack(Vertex& out, const GpuVertex& v, float width, float height) const {
         const unsigned slot = v.params & 255;
-        out = {{2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
-               {v.uOverW, v.vOverW, v.invW},
-               {kind, model ? modelWidth : float(slot%16*128),
-                      model ? modelHeight : float(slot/16*128),
-                      sprite ? blend : float(128-(v.params>>16))},
-               {v.light, PackFog(v.fog, smoothHaze), float((v.params>>8)&3), flash}};
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+        (void)width;
+        (void)height;
+#endif
+        out = {
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+            // View-space raw for world_v.cg; see PackVertex.
+            {v.x, v.y, v.invW, v.invW * 0.018f},
+#else
+            {2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
+#endif
+            {v.uOverW, v.vOverW, v.invW},
+            {kind, model ? modelWidth : float(slot%16*128),
+                   model ? modelHeight : float(slot/16*128),
+                   sprite ? blend : float(128-(v.params>>16))},
+            {v.light, PackFog(v.fog, smoothHaze), float((v.params>>8)&3), flash}};
     }
 
     float kind = 0, modelWidth = 0, modelHeight = 0, blend = 0, flash;
@@ -345,6 +382,10 @@ struct State {
     Program vert, frag;
     SceGxmVertexProgram* vp = nullptr;
     SceGxmFragmentProgram* fp = nullptr;
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // world_v.cg's projection uniforms, resolved once in Init.
+    const SceGxmProgramParameter* vsUniform[kVsUniformCount] = {};
+#endif
     Texture atlas = Empty(), palette = Empty(), fog = Empty(), scene = Empty(), overlay = Empty();
     std::map<std::pair<const Model*,int>,Skin> skins;
     std::map<const Sprite*,Texture> sprites;
@@ -649,6 +690,11 @@ bool Init() {
                                        : " | default off");
 #endif
 #endif
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // Startup marker: this line is the only way an installed build says it
+    // projects vertices in the vertex shader rather than on the CPU.
+    WriteRenderReport("GXM vertex-shader projection", 0, 0, " | on");
+#endif
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
     SceGxmVertexAttribute attrs[4]{};
@@ -661,6 +707,15 @@ bool Init() {
                     static_cast<uint8_t>(i==1 ? 3 : 4),
                     static_cast<uint16_t>(sceGxmProgramParameterGetResourceIndex(param))};
     }
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // The vertex shader's projection uniforms; Draw fills them per frame.
+    const char* uniformNames[] = {"uCenterX", "uCenterY", "uScaleX", "uScaleY",
+                                  "uFocalX", "uFocalY"};
+    for (int i = 0; ok && i < kVsUniformCount; ++i) {
+        s.vsUniform[i] = sceGxmProgramFindParameterByName(s.vert.data(), uniformNames[i]);
+        if (!s.vsUniform[i]) ok = false;
+    }
+#endif
     SceGxmVertexStream stream{sizeof(Vertex),SCE_GXM_INDEX_SOURCE_INDEX_16BIT};
     SceGxmBlendInfo blend{};
     blend.colorMask=SCE_GXM_COLOR_MASK_ALL;
@@ -1280,9 +1335,23 @@ bool Draw(const GpuFrame& frame) {
     const auto background = Color565(frame.background565);
     constexpr float corners[3][2] = {{-1, -1}, {-1, 3}, {3, -1}};
     for (unsigned i = 0; i < 3; ++i) {
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+        // world_v.cg projects view space, so solve each NDC corner back:
+        // with invW = 1, right = ndcX * width / (2*focalX) and up = ndcY
+        // * height / (2*focalY) land on this exact corner again. The
+        // depth slot stays zero, so the clear writes the depth it always
+        // wrote -- world vertices carry invW * 0.018 there instead.
+        clear[i] = {{corners[i][0] * frame.width / (2.0f * frame.focalX),
+                     corners[i][1] * frame.height / (2.0f * frame.focalY),
+                     1.0f, 0.0f},
+                    {0, 0, 1}, {-1, 0, 0, 0},
+                    {float(background & 255) / 255, float((background >> 8) & 255) / 255,
+                     float((background >> 16) & 255) / 255, 1}};
+#else
         clear[i] = {{corners[i][0], corners[i][1], 0, 1}, {0, 0, 1}, {-1, 0, 0, 0},
                     {float(background & 255) / 255, float((background >> 8) & 255) / 255,
                      float((background >> 16) & 255) / 255, 1}};
+#endif
     }
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     const auto submitStart = State::OpaqueClock::now();
@@ -1369,6 +1438,24 @@ bool Draw(const GpuFrame& frame) {
 #endif
     sceGxmSetCullMode(ctx,SCE_GXM_CULL_NONE);
     sceGxmSetVertexProgram(ctx,s.vp);
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+    // world_v.cg projects view space with these six scalars -- the same
+    // center, 2/size and focal the CPU projection used to apply. One
+    // reserve covers the clear and every batch below, the way libvita2d
+    // reserves before its own draws.
+    {
+        void* uniformBuffer = nullptr;
+        if (sceGxmReserveVertexDefaultUniformBuffer(ctx, &uniformBuffer) < 0 ||
+            !uniformBuffer)
+            return false;
+        const float values[kVsUniformCount] = {
+            frame.width * 0.5f, frame.height * 0.5f,
+            2.0f / frame.width, 2.0f / frame.height,
+            frame.focalX, frame.focalY};
+        for (int i = 0; i < kVsUniformCount; ++i)
+            sceGxmSetUniformDataF(uniformBuffer, s.vsUniform[i], 0, 1, &values[i]);
+    }
+#endif
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
     if (s.useSpecialized)
         currentFp = s.Fragment(State::Pass::Clear);
