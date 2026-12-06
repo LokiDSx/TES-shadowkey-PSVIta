@@ -1712,15 +1712,42 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
 #endif
         return false;
     }
-    Fill(s.overlay.get(),[&](int x,int y){
+    // The overlay is a full-screen surface that stays mostly transparent
+    // over the scene, so a row with nothing to show is bulk-zeroed instead
+    // of walked pixel by pixel: the old Fill pushed every texel of every
+    // row through the callback -- a coverage test (or an underlay compare),
+    // a branch and a 565 convert each -- and the empty rows are the bulk
+    // of that work. Rows with content pay the same per-pixel convert they
+    // always did; a fresh texture is fully written on the first frame just
+    // as before, so no stale texel can survive the skip.
+    auto* overlayData = static_cast<uint8_t*>(vita2d_texture_get_datap(s.overlay.get()));
+    const unsigned overlayStride = vita2d_texture_get_stride(s.overlay.get());
+    const unsigned overlayW = vita2d_texture_get_width(s.overlay.get());
+    const unsigned overlayH = vita2d_texture_get_height(s.overlay.get());
+    for (unsigned y = 0; y < overlayH; ++y) {
+        auto* out = reinterpret_cast<uint32_t*>(overlayData + y * overlayStride);
+        const uint16_t* src = layer.Row(y);
         if (coveredHud) {
-            const auto coverage = layer.CoverageRow(y)[x];
-            return coverage ? Color565(layer.Row(y)[x]) : 0u;
+            const uint8_t* coverage = layer.CoverageRow(y);
+            unsigned any = 0;
+            for (unsigned x = 0; x < overlayW; ++x) any |= coverage[x];
+            if (!any) {
+                std::memset(out, 0, overlayW * sizeof(uint32_t));
+                continue;
+            }
+            for (unsigned x = 0; x < overlayW; ++x)
+                out[x] = coverage[x] ? Color565(src[x]) : 0u;
+        } else {
+            const uint16_t* und =
+                under ? under->Data() + static_cast<size_t>(y) * layer.width() : nullptr;
+            if (und && std::memcmp(src, und, overlayW * sizeof(uint16_t)) == 0) {
+                std::memset(out, 0, overlayW * sizeof(uint32_t));
+                continue;
+            }
+            for (unsigned x = 0; x < overlayW; ++x)
+                out[x] = und && src[x] == und[x] ? 0u : Color565(src[x]);
         }
-        int i=y*layer.width()+x;
-        auto c=layer.Data()[i];
-        return under && c==under->Data()[i] ? 0u : Color565(c);
-    });
+    }
 #if defined(SK_VITA_GXM_DIRECT)
     const auto overlayReady = State::Clock::now();
 #elif defined(SK_VITA_GXM_HD)
