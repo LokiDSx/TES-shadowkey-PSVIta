@@ -5232,7 +5232,13 @@ int main(int argc, char** argv) {
     {
         std::ifstream splitProbe(std::string(kVitaDataRoot) + "/splitrender");
         zoneRenderer.splitRender = splitProbe.good();
+        std::ifstream sizeCullProbe(std::string(kVitaDataRoot) + "/no-gxm-size-cull");
+        zoneRenderer.screenSizeCull = !sizeCullProbe.good();
 #ifdef SK_VITA_RENDER_REPORT
+        if (zoneRenderer.screenSizeCull) {
+            sk::WriteRenderReport("GXM screen-size cull", 0, 0,
+                                  " | enabled | drop under 1 px projected radius");
+        }
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
         zoneRenderer.cullDistantAzraModels = !distanceProbe.good();
         if (zoneRenderer.cullDistantAzraModels) {
@@ -5372,6 +5378,8 @@ int main(int argc, char** argv) {
         double recordTailMs = 0.0;
         double recordFaces = 0.0;
         double recordEntities = 0.0;
+        // Placements the screen-size cull dropped, summed like the faces.
+        double recordSizeCulled = 0.0;
         // The chunks' own phase split (ZoneRenderer::RecordPhases), summed.
         double phModelBody = 0.0;
         double phRest = 0.0;
@@ -6167,6 +6175,7 @@ int main(int argc, char** argv) {
             windowStats.recordTailMs += recordTimings.mergeMs;
             windowStats.recordFaces += recordTimings.faceCount;
             windowStats.recordEntities += recordTimings.entityCount;
+            windowStats.recordSizeCulled += recordTimings.phases.sizeCulled;
             const auto& recPhases = recordTimings.phases;
             windowStats.phModelBody += recPhases.modelBody;
             windowStats.phRest += recPhases.rest;
@@ -6213,12 +6222,12 @@ int main(int argc, char** argv) {
                 sk::WriteRenderReport("GXM Fast probe split (ms/frame)", windowStats.frames,
                                       ms[2], detail);
                 std::snprintf(detail, sizeof(detail),
-                    " | record %.2f | head %.2f | chunks %.2f | tail %.2f | faces %.0f | entities %.0f",
+                    " | record %.2f | head %.2f | chunks %.2f | tail %.2f | faces %.0f | entities %.0f | size culled %.0f",
                     windowStats.recordMs / n, windowStats.recordHeadMs / n,
                     (windowStats.recordMs - windowStats.recordHeadMs -
                      windowStats.recordTailMs) / n,
                     windowStats.recordTailMs / n, windowStats.recordFaces / n,
-                    windowStats.recordEntities / n);
+                    windowStats.recordEntities / n, windowStats.recordSizeCulled / n);
                 sk::WriteRenderReport("GXM record split (ms/frame)", windowStats.frames,
                                       windowStats.recordMs, detail);
                 // The chunks split by what the work is, in CPU time summed

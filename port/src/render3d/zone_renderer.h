@@ -545,6 +545,14 @@ public:
     // Experimental Vita distance profile for Azra.
     bool cullDistantAzraModels = false;
 
+    // Drop a placement whose bounding sphere projects to under a pixel of
+    // the target: a speck that small cannot pay for the face loop over its
+    // triangles, and the bands would reject most of the commands on replay
+    // anyway. Armed on the Vita (main.cpp) unless the empty
+    // `no-gxm-size-cull` file sits in the data root; off by default so the
+    // Windows reference builds keep every placement the soft path draws.
+    bool screenSizeCull = false;
+
     // Experimental GXM scenery range, based on the frame's terrain extent.
     bool extendGpuTerrainRange = false;
     bool limitFoliageToTerrainRange = false;
@@ -594,6 +602,7 @@ public:
         double modelBody = 0.0;  // model: faces -- transform, clip, emit
         double rest = 0.0;       // everything else in the chunk
         double jobWall = 0.0;    // the chunks' durations, summed
+        int sizeCulled = 0;      // placements screenSizeCull dropped
     };
     struct Timings {
         double recordMs = 0.0;
