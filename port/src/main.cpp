@@ -5334,6 +5334,17 @@ int main(int argc, char** argv) {
 #endif
     sk::WriteRenderReport("GXM shared geometry mode", 0, 0,
                           shareGxmGeometry ? " | enabled" : " | disabled");
+    // The model-projection cache. `TriangleSink::BeginModelProjection` only
+    // hands SubmitModel a per-model array of transformed positions when this
+    // is on, and that array is what lets a face whose three corners all clear
+    // the near plane reuse their projection. Without it `allInFront` starts
+    // false and never becomes true, so every triangle runs ClipNear and
+    // projects all three corners again however far from the eye it is. Off
+    // with the empty `no-gxm-model-cache` file in the data root.
+    const bool cacheGxmModelProjection =
+        !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-model-cache").good();
+    sk::WriteRenderReport("GXM model projection cache", 0, 0,
+                          cacheGxmModelProjection ? " | enabled" : " | disabled");
 #ifdef SK_VITA_GXM_WIDE_TEST
     const bool shareWideGeometry =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-wide-shared-geometry").good();
@@ -5916,6 +5927,8 @@ int main(int argc, char** argv) {
 #endif
 #if defined(SK_VITA_GXM_COMBINED_RENDER)
                                    , true
+#elif defined(SK_VITA_GXM_SHARED_GEOMETRY)
+                                   , cacheGxmModelProjection
 #elif defined(SK_VITA_GXM_AUTOTEST)
                                    , cacheVitaModelProjection
 #endif

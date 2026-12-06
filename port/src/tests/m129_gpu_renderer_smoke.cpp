@@ -206,6 +206,38 @@ int main(int argc, char** argv) {
         }
         Check(idsKept, "recording a GPU frame leaves the melee probes' object IDs alone");
 
+        // The model-projection cache may only change how much a frame costs,
+        // never what it records: it lets a face whose three corners all clear
+        // the near plane reuse the projection already computed for those
+        // positions instead of clipping and projecting them again. Both paths
+        // therefore emit the same vertices, in the same order, in the same
+        // batches -- the second frame is the shipping build's setting.
+        sk::GpuFrame cached;
+        renderer.RenderGpu(cached, sk::Backbuffer::kWidth, sk::Backbuffer::kHeight, azra, camera,
+                           azraEntities, &models, /*billboards=*/{}, /*preparation=*/nullptr,
+                           /*cacheModelProjection=*/true);
+        bool sameVertices = cached.vertices.size() == frame.vertices.size();
+        for (size_t i = 0; sameVertices && i < frame.vertices.size(); ++i) {
+            const sk::GpuVertex& a = frame.vertices[i];
+            const sk::GpuVertex& b = cached.vertices[i];
+            sameVertices = a.x == b.x && a.y == b.y && a.invW == b.invW &&
+                           a.uOverW == b.uOverW && a.vOverW == b.vOverW &&
+                           a.light == b.light && a.fog == b.fog && a.params == b.params;
+        }
+        Check(sameVertices,
+              "the model-projection cache records the identical vertices (" +
+                  std::to_string(cached.vertices.size()) + " vs " +
+                  std::to_string(frame.vertices.size()) + ")");
+        bool sameBatches = cached.batches.size() == frame.batches.size();
+        for (size_t i = 0; sameBatches && i < frame.batches.size(); ++i) {
+            const sk::GpuBatch& a = frame.batches[i];
+            const sk::GpuBatch& b = cached.batches[i];
+            sameBatches = a.kind == b.kind && a.firstVertex == b.firstVertex &&
+                          a.vertexCount == b.vertexCount && a.model == b.model &&
+                          a.skinIndex == b.skinIndex && a.flashLevel == b.flashLevel;
+        }
+        Check(sameBatches, "and the identical batches");
+
         // Twice the size is the same frame, scaled: same triangles, every
         // vertex at twice the pixel coordinates.
         sk::GpuFrame doubled;
