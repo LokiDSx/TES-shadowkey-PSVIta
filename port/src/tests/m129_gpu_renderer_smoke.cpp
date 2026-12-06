@@ -262,6 +262,74 @@ int main(int argc, char** argv) {
         sk::GpuFrame none;
         renderer.RenderGpu(none, 0, 0, azra, camera, azraEntities, &models);
         Check(none.vertices.empty() && none.batches.empty(), "a zero-sized target records nothing");
+
+        // Parts mode: the Vita backend asks the record to skip the linear
+        // copy and packs straight from the chunk parts instead. The merge
+        // still has to produce the same triangle list -- sky first, in
+        // contiguous whole-triangle batches -- so rebuild it here the way
+        // the pack does (walking the parts in merge order) and compare
+        // against the copied frame above. Adjacent runs may stay split
+        // across part boundaries, so batches compare as coverage, not one
+        // to one.
+        sk::GpuFrame parts;
+        parts.packFromParts = true;
+        renderer.RenderGpu(parts, sk::Backbuffer::kWidth, sk::Backbuffer::kHeight, azra, camera,
+                           azraEntities, &models);
+        Check(parts.recordParts != nullptr && parts.vertices.empty(),
+              "packFromParts records into the parts and skips the copy");
+        std::vector<sk::GpuVertex> rebuilt;
+        bool sourcesOk = parts.batchSourcePart.size() == parts.batches.size() &&
+                         parts.batchSourceFirst.size() == parts.batches.size();
+        bool coveredByParts = true, whole = true, skyStillFirst = true, seenNonSky = false;
+        size_t linear = 0;
+        for (size_t b = 0; b < parts.batches.size(); ++b) {
+            const sk::GpuBatch& batch = parts.batches[b];
+            if (batch.firstVertex != linear) coveredByParts = false;
+            if (batch.vertexCount % 3 != 0) whole = false;
+            linear += batch.vertexCount;
+            if (batch.kind == sk::GpuBatch::Kind::Sky) {
+                if (seenNonSky) skyStillFirst = false;
+            } else {
+                seenNonSky = true;
+            }
+            if (!sourcesOk) continue;
+            const auto& part = (*parts.recordParts)[parts.batchSourcePart[b]];
+            const size_t first = parts.batchSourceFirst[b];
+            if (first + batch.vertexCount > part.vertices.size()) {
+                sourcesOk = false;
+                continue;
+            }
+            rebuilt.insert(rebuilt.end(),
+                           part.vertices.begin() + static_cast<std::ptrdiff_t>(first),
+                           part.vertices.begin() +
+                               static_cast<std::ptrdiff_t>(first + batch.vertexCount));
+        }
+        Check(sourcesOk && coveredByParts && whole && skyStillFirst,
+              "parts mode still records contiguous whole triangles, sky first (" +
+                  std::to_string(parts.batches.size()) + " batches)");
+        Check(parts.triangleCount() == frame.triangleCount() && linear == frame.vertices.size(),
+              "and the same triangle count as the copied frame (" +
+                  std::to_string(parts.triangleCount()) + ")");
+        bool sameList = rebuilt.size() == frame.vertices.size();
+        for (size_t i = 0; sameList && i < frame.vertices.size(); ++i) {
+            const sk::GpuVertex& a = frame.vertices[i];
+            const sk::GpuVertex& b = rebuilt[i];
+            sameList = a.x == b.x && a.y == b.y && a.invW == b.invW &&
+                       a.uOverW == b.uOverW && a.vOverW == b.vOverW &&
+                       a.light == b.light && a.fog == b.fog && a.params == b.params;
+        }
+        Check(sameList, "and the identical vertices once the parts are walked in order");
+
+        // A frame that carries model spans keeps the copy: the spans index
+        // the linear layout.
+        std::vector<sk::GpuModelSpan> spans;
+        sk::GpuFrame spanned;
+        spanned.packFromParts = true;
+        spanned.modelSpans = &spans;
+        renderer.RenderGpu(spanned, sk::Backbuffer::kWidth, sk::Backbuffer::kHeight, azra, camera,
+                           azraEntities, &models);
+        Check(spanned.recordParts == nullptr && !spanned.vertices.empty(),
+              "a frame carrying model spans keeps the linear copy");
     }
 
     // ---------------------------------------------------------------

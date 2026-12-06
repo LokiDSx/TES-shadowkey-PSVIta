@@ -49,6 +49,6 @@ void SetFusedVertexPack(bool enabled);
 void PrepareGeometry(const GpuFrame& frame);
 FrameTiming LastFrameTiming();
 #endif
-bool Draw(const GpuFrame& frame);
+bool Draw(GpuFrame& frame);
 bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud = false);
 }

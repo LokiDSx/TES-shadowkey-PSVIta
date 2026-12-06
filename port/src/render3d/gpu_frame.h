@@ -89,12 +89,37 @@ struct GpuFrame {
     // models and billboards as the engine submits them.
     std::vector<GpuBatch> batches;
 
+    // A standing request from the host: pack this frame straight from the
+    // record's chunk parts instead of the linear copy in `vertices`. That
+    // copy is one full write-and-read pass over every vertex just so the
+    // pack can read the same data back -- measured at 12.6 ms of the
+    // record's tail on the Vita, where the bus, not the cores, is the
+    // limit -- so a backend that can source the parts skips it. Clear()
+    // keeps the request: it says how every future frame is recorded.
+    bool packFromParts = false;
+    // Filled by the record when the linear copy was skipped: the chunk
+    // parts that hold the vertices, plus, for each batch in `batches`,
+    // which part its run came from and the part-local first vertex. All
+    // three empty on the copied path, where `vertices` holds everything.
+    std::vector<GpuFrame>* recordParts = nullptr;
+    std::vector<uint32_t> batchSourcePart;
+    std::vector<uint32_t> batchSourceFirst;
+
     void Clear() {
         vertices.clear();
         batches.clear();
+        batchSourcePart.clear();
+        batchSourceFirst.clear();
+        recordParts = nullptr;
         zone = nullptr;
     }
-    size_t triangleCount() const { return vertices.size() / 3; }
+    size_t triangleCount() const {
+        if (!vertices.empty()) return vertices.size() / 3;
+        // Parts mode: no linear copy, so count the batches' runs instead.
+        size_t triangles = 0;
+        for (const GpuBatch& batch : batches) triangles += batch.vertexCount;
+        return triangles / 3;
+    }
 };
 
 }  // namespace sk

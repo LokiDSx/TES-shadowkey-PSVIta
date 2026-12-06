@@ -226,6 +226,10 @@ struct GeometryStaging {
     struct Job {
         unsigned first, count;
         VertexPackBatch pack;
+        // Parts mode: where this job's output lands in the pool and which
+        // chunk part `first` indexes. On the copied path both reduce to
+        // `first` itself.
+        unsigned dstFirst = 0, part = 0;
 #ifdef SK_VITA_GXM_INDEXED_WORLD
         unsigned uniqueCount = 0, packedFirst = 0, indexBase = 0;
 #endif
@@ -1021,6 +1025,30 @@ void PrepareGeometry(const GpuFrame& frame) {
     state->packReject = "ok";
 }
 #endif  // SK_VITA_GXM_STAGED_PACK
+// How many vertices the pool must hold: the record's linear copy when it
+// exists, otherwise (parts mode, see GpuFrame::packFromParts) the sum of
+// the batches' runs.
+size_t FrameVertexCount(const GpuFrame& frame) {
+    if (!frame.vertices.empty() || !frame.recordParts) return frame.vertices.size();
+    size_t count = 0;
+    for (const GpuBatch& batch : frame.batches) count += batch.vertexCount;
+    return count;
+}
+// Parts-mode frames carry no linear vertex copy. The staged and serial
+// pack paths still read one, so rebuild it here -- the old merge's cost,
+// paid only when the direct pack is off (`no-gxm-staged-pack`).
+void MaterializeRecordParts(GpuFrame& frame) {
+    if (!frame.recordParts || !frame.vertices.empty()) return;
+    frame.vertices.reserve(FrameVertexCount(frame));
+    for (size_t b = 0; b < frame.batches.size(); ++b) {
+        const GpuBatch& batch = frame.batches[b];
+        const auto& part = (*frame.recordParts)[frame.batchSourcePart[b]];
+        const auto first = static_cast<std::ptrdiff_t>(frame.batchSourceFirst[b]);
+        frame.vertices.insert(frame.vertices.end(),
+                              part.vertices.begin() + first,
+                              part.vertices.begin() + first + batch.vertexCount);
+    }
+}
 #ifdef SK_VITA_GXM_DIRECT_PACK
 // Pack the frame straight into `dest` -- the frame's own pool buffer, already
 // allocated below the wait -- on the pool's workers: one pass over the
@@ -1036,18 +1064,29 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
     const auto start = std::chrono::steady_clock::now();
     constexpr unsigned kJobVertexLimit = 1536;  // Keep every job triangle aligned.
     stage.jobs.clear();
-    for (const auto& batch : frame.batches) {
+    for (size_t b = 0; b < frame.batches.size(); ++b) {
+        const auto& batch = frame.batches[b];
         const VertexPackBatch pack(batch);
-        const unsigned end = batch.firstVertex + batch.vertexCount;
-        for (unsigned first = batch.firstVertex; first < end; first += kJobVertexLimit)
-            stage.jobs.push_back({first, std::min(kJobVertexLimit, end - first), pack});
+        // Parts mode: `first` indexes the chunk part the batch's run came
+        // from and the output lands at the batch's linear first; on the
+        // copied path both are the batch's own firstVertex.
+        const unsigned part = frame.recordParts ? frame.batchSourcePart[b] : 0;
+        const unsigned srcFirst = frame.recordParts ? frame.batchSourceFirst[b]
+                                                    : batch.firstVertex;
+        const unsigned dstFirst = batch.firstVertex;
+        const unsigned end = srcFirst + batch.vertexCount;
+        for (unsigned first = srcFirst; first < end; first += kJobVertexLimit)
+            stage.jobs.push_back({first, std::min(kJobVertexLimit, end - first), pack,
+                                  dstFirst + (first - srcFirst), part});
     }
     const float width = static_cast<float>(frame.width);
     const float height = static_cast<float>(frame.height);
     BandPool::Shared().Run(static_cast<int>(stage.jobs.size()), [&](int i) {
         const auto& job = stage.jobs[i];
-        const auto* source = frame.vertices.data() + job.first;
-        Vertex* out = dest + job.first;
+        const GpuVertex* source = frame.recordParts
+            ? (*frame.recordParts)[job.part].vertices.data() + job.first
+            : frame.vertices.data() + job.first;
+        Vertex* out = dest + job.dstFirst;
         for (unsigned j = 0; j < job.count; ++j)
             job.pack.Pack(out[j], source[j], width, height);
     });
@@ -1107,7 +1146,7 @@ void Shutdown() {
     state.reset();
     vita2d_fini();
 }
-bool Draw(const GpuFrame& frame) {
+bool Draw(GpuFrame& frame) {
     auto& s = *state;
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     const auto frameStart = State::OpaqueClock::now();
@@ -1146,6 +1185,7 @@ bool Draw(const GpuFrame& frame) {
         stage.frame = nullptr;
         ++s.packStaged;
     } else {
+        MaterializeRecordParts(frame);
         PrepareGeometry(frame);
         staged = stage.frame == &frame;
         stage.frame = nullptr;
@@ -1218,7 +1258,8 @@ bool Draw(const GpuFrame& frame) {
     const auto artDone = State::OpaqueClock::now();
 #endif
     vita2d_pool_reset();
-    const size_t vertexBytes = frame.vertices.size() * sizeof(Vertex);
+    const size_t vertexCount = FrameVertexCount(frame);
+    const size_t vertexBytes = vertexCount * sizeof(Vertex);
     size_t bytes = vertexBytes;
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     const size_t indexBytes = s.useIndexedWorld ? frame.vertices.size() * sizeof(uint16_t) : 0;

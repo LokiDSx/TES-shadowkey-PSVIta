@@ -2864,8 +2864,14 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                    : 0;
         const size_t chunkCount = faceChunks + entityChunks + 1;
         std::vector<GpuFrame> localParts;
-        auto& parts = reuseGpuWorkerFrames ? m_GpuWorkerFrames : localParts;
-        if (reuseGpuWorkerFrames && !m_GpuWorkerZone) {
+        // Parts mode: the host asked (GpuFrame::packFromParts) for the pack
+        // to source these chunks directly, so they must outlive this call --
+        // always the reused frames, never the transient locals, even when
+        // the reuse A/B is off. A frame carrying model spans keeps the
+        // linear copy (the spans index it), so it stays on the old path.
+        const bool partsMode = gpuFrame->packFromParts && !modelSpans;
+        auto& parts = (reuseGpuWorkerFrames || partsMode) ? m_GpuWorkerFrames : localParts;
+        if ((reuseGpuWorkerFrames || partsMode) && !m_GpuWorkerZone) {
             m_GpuWorkerZone = &zone;
             m_GpuWorkerZoneSerial = zoneSerial;
         }
@@ -2908,7 +2914,11 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             total += parts[i].vertices.size();
             m_GpuWorkerCapacityGrowths += capacityGrowths[i];
         }
-        gpuFrame->vertices.reserve(total);
+        if (!partsMode) gpuFrame->vertices.reserve(total);
+        // The linear offset the next batch lands at: `vertices.size()`
+        // while the copy runs, a plain counter where the copy is skipped
+        // and the pack reads the parts instead.
+        uint32_t linearFirst = 0;
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i < chunkCount; ++i) {
                 const GpuFrame& part = parts[i];
@@ -2917,45 +2927,70 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     for (size_t j = entities.size() * e / entityChunks;
                          j < entities.size() * (e + 1) / entityChunks; ++j) {
                         auto& span = (*modelSpans)[j];
-                        if (span.vertexCount) span.firstVertex += static_cast<uint32_t>(gpuFrame->vertices.size());
+                        if (span.vertexCount) span.firstVertex += linearFirst;
                     }
                 }
                 for (const GpuBatch& batch : part.batches) {
                     if ((batch.kind == GpuBatch::Kind::Sky) != (pass == 0)) continue;
                     GpuBatch merged = batch;
-                    merged.firstVertex = static_cast<uint32_t>(gpuFrame->vertices.size());
-                    gpuFrame->vertices.insert(
-                        gpuFrame->vertices.end(),
-                        part.vertices.begin() + static_cast<std::ptrdiff_t>(batch.firstVertex),
-                        part.vertices.begin() +
-                            static_cast<std::ptrdiff_t>(batch.firstVertex + batch.vertexCount));
+                    merged.firstVertex = linearFirst;
+                    if (!partsMode) {
+                        gpuFrame->vertices.insert(
+                            gpuFrame->vertices.end(),
+                            part.vertices.begin() + static_cast<std::ptrdiff_t>(batch.firstVertex),
+                            part.vertices.begin() +
+                                static_cast<std::ptrdiff_t>(batch.firstVertex + batch.vertexCount));
+                    }
                     GpuBatch* last = gpuFrame->batches.empty() ? nullptr : &gpuFrame->batches.back();
+                    // Parts mode merges only within one part: a batch's
+                    // source stays a single (part, first) run -- ranges
+                    // inside a part are contiguous by construction, since
+                    // the sink appends the batch list and its vertices
+                    // together.
                     if (last && last->kind == merged.kind && last->model == merged.model &&
                         last->skinIndex == merged.skinIndex &&
                         last->flashLevel == merged.flashLevel &&
-                        merged.kind != GpuBatch::Kind::Billboard) {
+                        merged.kind != GpuBatch::Kind::Billboard &&
+                        (!partsMode || gpuFrame->batchSourcePart.back() == i)) {
                         last->vertexCount += merged.vertexCount;
                     } else {
                         gpuFrame->batches.push_back(merged);
+                        if (partsMode) {
+                            gpuFrame->batchSourcePart.push_back(static_cast<uint32_t>(i));
+                            gpuFrame->batchSourceFirst.push_back(batch.firstVertex);
+                        }
                     }
+                    linearFirst += merged.vertexCount;
                 }
             }
         }
+        if (partsMode) gpuFrame->recordParts = &parts;
         if (reuseGpuWorkerFrames) {
             // Retain storage only. Batches can reference zone or model assets.
             constexpr size_t kMaxRetainedBytes = 4 * 1024 * 1024;
-            size_t remaining = kMaxRetainedBytes;
-            for (GpuFrame& part : parts) {
-                part.Clear();
-                const size_t bytes = part.vertices.capacity() * sizeof(GpuVertex) +
-                                     part.batches.capacity() * sizeof(GpuBatch);
-                if (bytes <= remaining) {
-                    remaining -= bytes;
-                } else {
-                    part = GpuFrame{};
+            if (partsMode) {
+                // The parts still hold this frame until Draw packs them:
+                // keep every size (the next record clears them) and only
+                // count what is retained.
+                size_t retained = 0;
+                for (const GpuFrame& part : parts)
+                    retained += part.vertices.capacity() * sizeof(GpuVertex) +
+                                part.batches.capacity() * sizeof(GpuBatch);
+                m_RetainedGpuWorkerBytes = retained;
+            } else {
+                size_t remaining = kMaxRetainedBytes;
+                for (GpuFrame& part : parts) {
+                    part.Clear();
+                    const size_t bytes = part.vertices.capacity() * sizeof(GpuVertex) +
+                                         part.batches.capacity() * sizeof(GpuBatch);
+                    if (bytes <= remaining) {
+                        remaining -= bytes;
+                    } else {
+                        part = GpuFrame{};
+                    }
                 }
+                m_RetainedGpuWorkerBytes = kMaxRetainedBytes - remaining;
             }
-            m_RetainedGpuWorkerBytes = kMaxRetainedBytes - remaining;
         }
         for (size_t i = 0; i < auditedVertexCounts.size(); ++i) {
             if (auditedVertexCounts[i])

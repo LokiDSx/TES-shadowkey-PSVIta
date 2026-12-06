@@ -5188,6 +5188,14 @@ int main(int argc, char** argv) {
     // -- it is also where the melee probes' object IDs come from -- and
     // reused for the frames the Frame Rate setting draws in between.
     sk::GpuFrame gpuFrame;
+#ifdef SK_VITA_GXM
+    // The GXM backend packs straight from the record's chunk parts: the
+    // record's tail would only be a linear copy of every vertex for the
+    // pack to read straight back, and on the Vita that copy is bus time
+    // (~12 ms of the tail). RenderGpu leaves the parts in `recordParts`
+    // instead; see GpuFrame::packFromParts.
+    gpuFrame.packFromParts = true;
+#endif
 #ifdef SK_VITA_GXM_FAST
     sk::Backbuffer gpuHud, gpuHudColumn;
     bool gpuUnderValid = false;
