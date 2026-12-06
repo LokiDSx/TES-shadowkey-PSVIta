@@ -219,11 +219,11 @@ constexpr auto worldMsaa = SCE_GXM_MULTISAMPLE_2X;
 #else
 // The offscreen world target's sample mode, and the mode every world
 // fragment program is created with: Init sets it before either exists.
-// MSAA 2x doubles the world scene's rasterization and the resolve that
-// Present blocks on, and the frame's budget has moved to the GPU. Off by
-// default; the empty `gxm-msaa` file in the data root brings 2x back for
-// an A/B on the same install.
-SceGxmMultisampleMode worldMsaa = SCE_GXM_MULTISAMPLE_NONE;
+// Turning 2x off measured no frame win -- the resolve wait costs 0.80 ms
+// per 1k triangles with it on and off -- so the default stays 2x for the
+// edges it cleans up. The empty `no-gxm-msaa` file in the data root drops
+// it for an A/B on the same install.
+SceGxmMultisampleMode worldMsaa = SCE_GXM_MULTISAMPLE_2X;
 #endif
 
 struct OffscreenTarget {
@@ -601,8 +601,8 @@ bool Init() {
     // Read once, before the target and the fragment programs are created
     // from it. The benchmark builds skip the switch; their header says
     // MSAA2.
-    if (std::ifstream("ux0:/data/shadowkey/gxm-msaa").good())
-        worldMsaa = SCE_GXM_MULTISAMPLE_2X;
+    if (std::ifstream("ux0:/data/shadowkey/no-gxm-msaa").good())
+        worldMsaa = SCE_GXM_MULTISAMPLE_NONE;
 #endif
     WriteRenderReport("GXM world MSAA", 0, 0,
                       worldMsaa == SCE_GXM_MULTISAMPLE_NONE ? " | off" : " | 2x");
