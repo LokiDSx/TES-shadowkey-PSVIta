@@ -211,7 +211,20 @@ struct GeometryStaging {
 };
 #endif
 #ifdef SK_VITA_GXM_HD
+#ifdef SK_VITA_GXM_AUTOTEST
+// The benchmark's report header records MSAA2 as the run's condition, so
+// the benchmark builds keep the sample mode their references were made
+// under instead of changing it along with the shipping renderer.
 constexpr auto worldMsaa = SCE_GXM_MULTISAMPLE_2X;
+#else
+// The offscreen world target's sample mode, and the mode every world
+// fragment program is created with: Init sets it before either exists.
+// MSAA 2x doubles the world scene's rasterization and the resolve that
+// Present blocks on, and the frame's budget has moved to the GPU. Off by
+// default; the empty `gxm-msaa` file in the data root brings 2x back for
+// an A/B on the same install.
+SceGxmMultisampleMode worldMsaa = SCE_GXM_MULTISAMPLE_NONE;
+#endif
 
 struct OffscreenTarget {
     SceGxmRenderTarget* target = nullptr;
@@ -418,15 +431,22 @@ bool ResizeOffscreen(State& s, unsigned width, unsigned height) {
 
     auto offscreen = std::make_unique<OffscreenTarget>();
     const unsigned stride = vita2d_texture_get_stride(resolved.get()) / sizeof(uint32_t);
+    // The scale mode follows the target's sample mode: a downscale resolves
+    // the target's MSAA samples into this surface.
+    const auto scaleMode = worldMsaa == SCE_GXM_MULTISAMPLE_NONE
+                               ? SCE_GXM_COLOR_SURFACE_SCALE_NONE
+                               : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE;
     if (sceGxmColorSurfaceInit(&offscreen->color, SCE_GXM_COLOR_FORMAT_A8B8G8R8,
-            SCE_GXM_COLOR_SURFACE_LINEAR, SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
+            SCE_GXM_COLOR_SURFACE_LINEAR, scaleMode,
             SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT, width, height, stride,
             vita2d_texture_get_datap(resolved.get())) < 0) return false;
 
     const unsigned depthWidth = (width + SCE_GXM_TILE_SIZEX - 1) & ~(SCE_GXM_TILE_SIZEX - 1);
     const unsigned depthHeight = (height + SCE_GXM_TILE_SIZEY - 1) & ~(SCE_GXM_TILE_SIZEY - 1);
-    // GXM 2x multisampling doubles depth samples along Y. The stride is unchanged.
-    const unsigned depthSize = depthWidth * depthHeight * 2 * sizeof(uint32_t);
+    // GXM 2x multisampling doubles depth samples along Y; the stride is
+    // unchanged. One sample per pixel without it.
+    const unsigned depthSamples = worldMsaa == SCE_GXM_MULTISAMPLE_NONE ? 1u : 2u;
+    const unsigned depthSize = depthWidth * depthHeight * depthSamples * sizeof(uint32_t);
     const unsigned allocationSize = (depthSize + 4095) & ~4095u;
     offscreen->memory = sceKernelAllocMemBlock("shadowkey_world_depth",
         SCE_KERNEL_MEMBLOCK_TYPE_USER_RW_UNCACHE, allocationSize, nullptr);
@@ -451,8 +471,9 @@ bool ResizeOffscreen(State& s, unsigned width, unsigned height) {
     s.offscreen = std::move(offscreen);
     s.scene = std::move(resolved);
     char details[104];
-    std::snprintf(details, sizeof(details), " | scene %ux%u | stride %u px | MSAA 2x",
-                  width, height, stride);
+    std::snprintf(details, sizeof(details), " | scene %ux%u | stride %u px | %s",
+                  width, height, stride,
+                  worldMsaa == SCE_GXM_MULTISAMPLE_NONE ? "MSAA off" : "MSAA 2x");
     WriteRenderReport("GXM offscreen ready", 0, 0, details);
     return true;
 }
@@ -574,6 +595,17 @@ bool Init() {
 #ifdef SK_VITA_GXM_SMOOTH_HAZE
     WriteRenderReport("GXM smooth haze", 0, 0,
                       SmoothHazeEnabled() ? " | interpolated LUT" : " | stepped LUT");
+#endif
+#if defined(SK_VITA_GXM_HD)
+#ifndef SK_VITA_GXM_AUTOTEST
+    // Read once, before the target and the fragment programs are created
+    // from it. The benchmark builds skip the switch; their header says
+    // MSAA2.
+    if (std::ifstream("ux0:/data/shadowkey/gxm-msaa").good())
+        worldMsaa = SCE_GXM_MULTISAMPLE_2X;
+#endif
+    WriteRenderReport("GXM world MSAA", 0, 0,
+                      worldMsaa == SCE_GXM_MULTISAMPLE_NONE ? " | off" : " | 2x");
 #endif
 #ifdef SK_VITA_GXM_DIRECT
     vita2d_init_advanced_with_msaa(kPoolBytes, worldMsaa);
@@ -1103,11 +1135,12 @@ bool Draw(const GpuFrame& frame) {
     if (!UploadZone(*frame.zone)) return false;
     if (!s.drawn) {
         char details[104];
-        std::snprintf(details, sizeof(details), " | viewport %ux%u | display stride 1024 px | MSAA 2x"
+        std::snprintf(details, sizeof(details), " | viewport %ux%u | display stride 1024 px | %s"
 #ifdef SK_VITA_GXM_DIRECT_NO_FULLSCREEN_CLEAR
                       " | viewport and bars clear"
 #endif
-                      , unsigned(frame.width), unsigned(frame.height));
+                      , unsigned(frame.width), unsigned(frame.height),
+                      worldMsaa == SCE_GXM_MULTISAMPLE_NONE ? "MSAA off" : "MSAA 2x");
         WriteRenderReport("GXM direct display world", 0, 0, details);
     }
 #elif defined(SK_VITA_GXM_HD)
