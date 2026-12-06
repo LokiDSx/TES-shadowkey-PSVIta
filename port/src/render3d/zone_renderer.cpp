@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
-#include <cstring>
 #include <memory>
 #include <cmath>
 #include <optional>
@@ -2876,48 +2875,33 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             std::chrono::steady_clock::now() - jobStart).count();
             ph.rest = ph.jobWall - ph.modelBody;
         });
+        size_t total = 0;
         const auto mergeStart = Clock::now();
         for (size_t i = 0; i < chunkCount; ++i) {
+            total += parts[i].vertices.size();
             m_GpuWorkerCapacityGrowths += capacityGrowths[i];
         }
-        // The stitched frame's layout, per part: where its sky run and its
-        // non-sky run start in the part and where they land in the frame.
-        // Each part emits its triangles in order, so within a part every
-        // batch of one kind is a single contiguous run -- the tail chunk
-        // submits its skybox before its billboards, and the other chunks
-        // submit no sky at all.
-        constexpr size_t kMaxChunks = BandPool::kMaxSharedThreads * 6 + 1;
-        std::array<size_t, kMaxChunks> skySrc{}, skyDst{}, skyLen{};
-        std::array<size_t, kMaxChunks> nonSkySrc{}, nonSkyDst{}, nonSkyLen{};
-        // Batch metadata only: a few hundred records, so the walk below
-        // stays on this thread. It assigns every destination vertex offset
-        // it will need, which is what lets the copies run in parallel after.
-        size_t dstCursor = 0;
+        gpuFrame->vertices.reserve(total);
         for (int pass = 0; pass < 2; ++pass) {
             for (size_t i = 0; i < chunkCount; ++i) {
                 const GpuFrame& part = parts[i];
-                if (pass == 0) {
-                    skyDst[i] = dstCursor;
-                } else {
-                    nonSkyDst[i] = dstCursor;
-                    if (modelSpans && i >= faceChunks && i < faceChunks + entityChunks) {
-                        const size_t e = i - faceChunks;
-                        for (size_t j = entities.size() * e / entityChunks;
-                             j < entities.size() * (e + 1) / entityChunks; ++j) {
-                            auto& span = (*modelSpans)[j];
-                            if (span.vertexCount) span.firstVertex += static_cast<uint32_t>(dstCursor);
-                        }
+                if (modelSpans && pass == 1 && i >= faceChunks && i < faceChunks + entityChunks) {
+                    const size_t e = i - faceChunks;
+                    for (size_t j = entities.size() * e / entityChunks;
+                         j < entities.size() * (e + 1) / entityChunks; ++j) {
+                        auto& span = (*modelSpans)[j];
+                        if (span.vertexCount) span.firstVertex += static_cast<uint32_t>(gpuFrame->vertices.size());
                     }
                 }
                 for (const GpuBatch& batch : part.batches) {
                     if ((batch.kind == GpuBatch::Kind::Sky) != (pass == 0)) continue;
-                    size_t& src = pass == 0 ? skySrc[i] : nonSkySrc[i];
-                    size_t& len = pass == 0 ? skyLen[i] : nonSkyLen[i];
-                    if (len == 0) src = batch.firstVertex;
                     GpuBatch merged = batch;
-                    merged.firstVertex = static_cast<uint32_t>(dstCursor);
-                    dstCursor += batch.vertexCount;
-                    len += batch.vertexCount;
+                    merged.firstVertex = static_cast<uint32_t>(gpuFrame->vertices.size());
+                    gpuFrame->vertices.insert(
+                        gpuFrame->vertices.end(),
+                        part.vertices.begin() + static_cast<std::ptrdiff_t>(batch.firstVertex),
+                        part.vertices.begin() +
+                            static_cast<std::ptrdiff_t>(batch.firstVertex + batch.vertexCount));
                     GpuBatch* last = gpuFrame->batches.empty() ? nullptr : &gpuFrame->batches.back();
                     if (last && last->kind == merged.kind && last->model == merged.model &&
                         last->skinIndex == merged.skinIndex &&
@@ -2930,25 +2914,6 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 }
             }
         }
-        // Size the destination, then move the vertices on the pool: the
-        // stitched frame is ~3 MB of triangle data at the heavy views, and
-        // a serial copy of it sat in the frame as `tail` (8-14 ms) while
-        // the four workers had nothing left to do. Each part is one or two
-        // memcpys, so the pool spreads that across the cores.
-        gpuFrame->vertices.resize(dstCursor);
-        GpuVertex* const stitched = gpuFrame->vertices.data();
-        BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
-            const size_t i = static_cast<size_t>(c);
-            const GpuFrame& part = parts[i];
-            if (skyLen[i]) {
-                std::memcpy(stitched + skyDst[i], part.vertices.data() + skySrc[i],
-                            skyLen[i] * sizeof(GpuVertex));
-            }
-            if (nonSkyLen[i]) {
-                std::memcpy(stitched + nonSkyDst[i], part.vertices.data() + nonSkySrc[i],
-                            nonSkyLen[i] * sizeof(GpuVertex));
-            }
-        });
         if (reuseGpuWorkerFrames) {
             // Retain storage only. Batches can reference zone or model assets.
             constexpr size_t kMaxRetainedBytes = 4 * 1024 * 1024;
