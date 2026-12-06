@@ -64,6 +64,14 @@ if(VITA)
   # plain reconfigure would silently turn back on.
   set(SK_DEBUG_SUITE OFF CACHE BOOL "" FORCE)
 
+  # VitaSDK's toolchain only fills CMAKE_CXX_FLAGS_RELEASE (-O3 -DNDEBUG);
+  # CMAKE_CXX_FLAGS stays empty and CMake keeps the build type unset unless
+  # asked. A plain "cmake -S port -B build" then compiles the whole port
+  # with no -O at all. An explicit -DCMAKE_BUILD_TYPE=Debug still wins.
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+  endif()
+
   # Everything SDL2 brings with it on this host: the GXM video driver, the
   # accelerated renderer, the touch/keyboard/HID input, the audio device
   # and the built-in "PSVita Controller" gamepad mapping. SDL2::SDL2 is
