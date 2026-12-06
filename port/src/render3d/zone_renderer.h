@@ -581,20 +581,18 @@ public:
     // `phases` splits the GPU frame's *chunks* -- the parallel middle of
     // `record` -- by what the work is, as CPU time summed over the chunks
     // (so they add up to roughly `chunks * average thread count`, not to the
-    // `chunks` wall the record split reports). The split exists to decide
-    // what a vertex-shader transform can remove: `faceXform`/`modelBody`
-    // are the transform and per-vertex work a shader would take over,
-    // `probe`/`faceTri`/`modelPrep` are what the CPU would still have to
-    // do, and `rest` is everything around them (chunk setup, sky,
-    // billboards). `jobWall` is the sum of the chunks' own durations, the
-    // check that the phases did not swallow a phase somewhere.
+    // `chunks` wall the record split reports). The finer split (probe, face
+    // xform, face tri, model prep) existed to decide what a vertex-shader
+    // transform could remove; it cost a clock read per face and per model
+    // -- about 5,000 reads, near a tenth of the summed chunk time -- so it
+    // is gone now that the decision is made. What is left is the term the
+    // spike attacks (`modelBody`), everything a chunk spends on anything
+    // else (`rest`: the face loop, the culls, chunk setup, sky,
+    // billboards), and `jobWall`, the sum of the chunks' own durations --
+    // the check that the phases did not swallow a phase somewhere.
     struct RecordPhases {
-        double probe = 0.0;      // face loop: the probe-column clear test
-        double faceXform = 0.0;  // face loop: corners -- transform, UV, light
-        double faceTri = 0.0;    // face loop: near clip, project, emit
-        double modelPrep = 0.0; // model: frustum cull, placement matrix
         double modelBody = 0.0;  // model: faces -- transform, clip, emit
-        double rest = 0.0;       // chunk setup, sky, billboards
+        double rest = 0.0;       // everything else in the chunk
         double jobWall = 0.0;    // the chunks' durations, summed
     };
     struct Timings {
