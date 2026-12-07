@@ -1702,7 +1702,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         const float lenY = std::sqrt(tanY * tanY + 1.0f);
         if (std::fabs(rright) - tanX * rforward > radius * lenX) return;
         if (std::fabs(rup) - tanY * rforward > radius * lenY) return;
-        // A sphere that projects to under a pixel and a half of this target
+        // A sphere that projects to under two pixels of this target
         // changes at most a speck of the frame, and its face loop, clip and
         // command replay cost exactly what a model in plain sight costs --
         // so when `screenSizeCull` is on, it never runs. The bound is
@@ -1710,8 +1710,8 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         // gives the largest screen radius the placement can ever have (as
         // the eye approaches the sphere the tangent circle grows without
         // limit, so anything that touches or straddles the near plane
-        // fails the test below and stays), and only a model still under a
-        // pixel and a half at that range is dropped. Both passes read the
+        // fails the test below and stays), and only a model still under
+        // two pixels at that range is dropped. Both passes read the
         // same member, so the pick probe refuses exactly what the frame
         // does not draw.
         if (screenSizeCull && std::isfinite(radius) && radius > 0.0f &&
@@ -1719,7 +1719,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
             const float distSq = rright * rright + rup * rup + rforward * rforward;
             const float nearest = std::sqrt(distSq) - radius;
             if (nearest > 0.0f) {
-                constexpr float kMinScreenRadiusPx = 1.5f;
+                constexpr float kMinScreenRadiusPx = 2.0f;
                 const float focal = std::max(focalX, focalY);
                 if (focal * radius / nearest < kMinScreenRadiusPx) {
                     if (ph) ++ph->sizeCulled;

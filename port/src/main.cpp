@@ -5245,7 +5245,7 @@ int main(int argc, char** argv) {
 #ifdef SK_VITA_RENDER_REPORT
         if (zoneRenderer.screenSizeCull) {
             sk::WriteRenderReport("GXM screen-size cull", 0, 0,
-                                  " | enabled | drop under 1.5 px projected radius");
+                                  " | enabled | drop under 2 px projected radius");
         }
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
         zoneRenderer.cullDistantAzraModels = !distanceProbe.good();

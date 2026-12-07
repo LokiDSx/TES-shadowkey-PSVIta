@@ -545,7 +545,7 @@ public:
     // Experimental Vita distance profile for Azra.
     bool cullDistantAzraModels = false;
 
-    // Drop a placement whose bounding sphere projects to under 1.5 px of
+    // Drop a placement whose bounding sphere projects to under 2 px of
     // the target: a speck that small cannot pay for the face loop over its
     // triangles, and the bands would reject most of the commands on replay
     // anyway. Armed on the Vita (main.cpp) unless the empty
