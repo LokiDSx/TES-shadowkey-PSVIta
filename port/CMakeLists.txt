@@ -663,6 +663,21 @@ if(VITA)
         set(vita_name "Shadowkey GXM Terrain Range")
       endif()
     endif()
+    # Pipeline the present for the shipping build: the resolve wait, the
+    # display and the swap move behind the next frame's record, so the
+    # record and the pack run inside the GPU's render window instead of
+    # after it. The benchmark builds keep the present they measure.
+    set(defer_default OFF)
+    if(SK_VITA_VARIANT STREQUAL "gxm-hd-fast-lut-opaque" AND NOT SK_VITA_PROBE_CULL AND
+        NOT SK_VITA_GXM_COMBINED_RENDER AND NOT SK_VITA_GXM_AUTOTEST AND
+        NOT SK_VITA_GXM_PACK_FOLIAGE_AB AND NOT SK_VITA_GXM_WORKER_GAMEPLAY_AB AND
+        NOT SK_VITA_GXM_WORKER_STATE_AB)
+      set(defer_default ON)
+    endif()
+    option(SK_VITA_GXM_DEFER_PRESENT "Pipeline the present behind the next frame's record" ${defer_default})
+    if(SK_VITA_GXM_DEFER_PRESENT)
+      target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_DEFER_PRESENT)
+    endif()
     if(gxm_optimized)
       target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_OPTIMIZED)
       set(vita_id SKVT00015)

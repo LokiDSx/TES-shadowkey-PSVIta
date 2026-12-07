@@ -5955,6 +5955,13 @@ int main(int argc, char** argv) {
             recordTimings = zoneRenderer.lastTimings();
 #endif
 #endif
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+            // The previous frame's present waits for the GPU right here.
+            // Its record has already run for this frame, so the wait lands
+            // inside the GPU's render window instead of in front of the
+            // next record, and the pack below writes its own pool region.
+            sk::gxm::PresentEnd();
+#endif
             if (!sk::gxm::Draw(gpuFrame)) {
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
                 sk::ResetMeasuredFrame();
@@ -6093,8 +6100,15 @@ int main(int argc, char** argv) {
         sk::MeasureFrameStage(sk::FrameStage::Hud, hudReady - underlayReady);
         sk::SetMeasuredFrameMode(pc.frameRate(), coveredHud, probesUpdated);
 #endif
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+        // Half a present: the overlay is written now, the display and the
+        // swap wait for PresentEnd after the next frame's record.
+        const bool presented = coveredHud ? sk::gxm::PresentBegin(layer, nullptr, true)
+                                          : sk::gxm::PresentBegin(layer, &gpuUnder, false);
+#else
         const bool presented = coveredHud ? window.PresentCoveredGpuScene(layer)
                                           : window.PresentGpuScene(layer, gpuUnder);
+#endif
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
         if (!presented) sk::ResetMeasuredFrame();
 #endif

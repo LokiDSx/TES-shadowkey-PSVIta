@@ -51,4 +51,12 @@ FrameTiming LastFrameTiming();
 #endif
 bool Draw(GpuFrame& frame);
 bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud = false);
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+// The pipelined present, in two phases: PresentBegin writes the overlay at
+// the end of one frame, PresentEnd -- called after the next frame's record
+// -- waits for the GPU, displays and swaps. Menus and the software fallback
+// keep the all-in-one Present, which runs both phases back to back.
+bool PresentBegin(const Backbuffer& layer, const Backbuffer* under, bool coveredHud);
+bool PresentEnd();
+#endif
 }

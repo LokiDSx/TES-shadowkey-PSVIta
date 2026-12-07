@@ -397,6 +397,14 @@ struct State {
     bool uploaded = false;
     unsigned drawn = 0, failed = 0;
     int sceneWidth = 0;
+    // The present runs in two phases: PresentBegin records what PresentEnd
+    // still needs, and the gameplay path calls PresentEnd only after the
+    // next frame's record -- so the record runs inside the GPU's window.
+    bool pendingPresent = false;
+    bool presentShowScene = false;
+    bool presentCoveredHud = false;
+    const Backbuffer* presentLayer = nullptr;
+    bool deferPresent = false;
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     Program opaqueFrag;
     SceGxmFragmentProgram* opaqueFp = nullptr;
@@ -404,6 +412,7 @@ struct State {
     bool drawReady = false;
     using OpaqueClock = std::chrono::steady_clock;
     OpaqueClock::time_point statsStart{}, lastPresent{};
+    OpaqueClock::time_point presentStart{}, resolveStart{};
     std::array<double, 9> frameStages{}, stageTotals{};
     // `prep`'s own four: the resize/zone upload, the per-batch art lookup,
     // the vertex pack, and `fill` -- the part of the pack window that is
@@ -422,6 +431,7 @@ struct State {
     bool displaySceneOpen = false;
     using Clock = std::chrono::steady_clock;
     Clock::time_point statsSince{};
+    Clock::time_point overlayStart{}, overlayReady{};
     std::array<double, 5> stages{};
     unsigned statsFrames = 0;
 #elif defined(SK_VITA_GXM_HD)
@@ -698,6 +708,16 @@ bool Init() {
     // Startup marker: this line is the only way an installed build says it
     // projects vertices in the vertex shader rather than on the CPU.
     WriteRenderReport("GXM vertex-shader projection", 0, 0, " | on");
+#endif
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+    // The pipelined present is on unless the empty `no-gxm-defer-present`
+    // file in the data root says otherwise; the startup marker is how an
+    // installed build says which of the two it is running.
+    s.deferPresent =
+        !std::ifstream("ux0:/data/shadowkey/no-gxm-defer-present").good();
+    WriteRenderReport("GXM deferred present", 0, 0,
+                      s.deferPresent ? " | on | record inside the GPU window"
+                                     : " | off | no-gxm-defer-present");
 #endif
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
@@ -1216,7 +1236,13 @@ bool Draw(GpuFrame& frame) {
 #ifdef SK_VITA_GXM_COMBINED_RENDER
     const auto reuseBegin = State::OpaqueClock::now();
 #endif
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+    // PresentEnd already drained the GPU before this Draw: the deferred
+    // present runs between the record and here, and the pack below writes
+    // past the display's own pool region instead of over it.
+#else
     vita2d_wait_rendering_done();
+#endif
 #ifdef SK_VITA_GXM_DIRECT
     s.stages[0] += std::chrono::duration<double, std::milli>(State::Clock::now() - reuseStart).count();
 #endif
@@ -1257,7 +1283,14 @@ bool Draw(GpuFrame& frame) {
     defined(SK_VITA_GXM_OPAQUE_MODELS)
     const auto artDone = State::OpaqueClock::now();
 #endif
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+    // No reset: the cursor sits just past the display region PresentEnd
+    // allocated, and the scene that last read this pack's region was
+    // drained by that same PresentEnd. PresentEnd resets the pool for the
+    // display once the GPU is done with everything before it.
+#else
     vita2d_pool_reset();
+#endif
     const size_t vertexCount = FrameVertexCount(frame);
     const size_t vertexBytes = vertexCount * sizeof(Vertex);
     size_t bytes = vertexBytes;
@@ -1704,18 +1737,41 @@ bool Draw(GpuFrame& frame) {
     if (ok) { --s.failed; ++s.drawn; }
     return ok;
 }
+// The present runs in two phases. PresentBegin's half ends at the overlay
+// fill; PresentEnd's half drains the GPU, records the display and swaps.
+// Present (menus, the software fallback) runs both halves back to back,
+// which is what the single-function present always did. The gameplay path
+// calls them apart under SK_VITA_GXM_DEFER_PRESENT, so the next frame's
+// record runs inside the GPU's render window instead of after its wait.
+static bool PresentPhase(const Backbuffer* layer, const Backbuffer* under, bool coveredHud,
+                         bool begin);
 bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) {
+    PresentPhase(nullptr, nullptr, false, false);
+    if (!PresentPhase(&layer, under, coveredHud, true)) return false;
+    return PresentPhase(nullptr, nullptr, false, false);
+}
+#ifdef SK_VITA_GXM_DEFER_PRESENT
+bool PresentBegin(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) {
+    return PresentPhase(&layer, under, coveredHud, true);
+}
+bool PresentEnd() { return PresentPhase(nullptr, nullptr, false, false); }
+#endif
+static bool PresentPhase(const Backbuffer* layer, const Backbuffer* under, bool coveredHud,
+                         bool begin) {
     auto& s=*state;
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
-    s.frameTiming.presented = false;
-    s.staging.frame = nullptr;
+    if (begin) {
+        s.frameTiming.presented = false;
+        s.staging.frame = nullptr;
+    }
 #endif
-    const bool showScene = under || coveredHud;
+    const bool showScene = begin ? (under || coveredHud) : s.presentShowScene;
+    if (begin) {
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
     if (!showScene) ResetMeasuredFrame();
 #endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
-    const auto presentStart = State::OpaqueClock::now();
+    s.presentStart = State::OpaqueClock::now();
     if (!showScene) {
         s.lastPresent = {};
 #ifdef SK_VITA_GXM_COMBINED_RENDER
@@ -1736,7 +1792,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
 #if defined(SK_VITA_GXM_DIRECT)
     if (showScene && !s.displaySceneOpen) return false;
     if (!showScene) vita2d_wait_rendering_done();
-    const auto overlayStart = State::Clock::now();
+    s.overlayStart = State::Clock::now();
 #elif defined(SK_VITA_GXM_HD)
     // Draw drained the previous display before submitting this world. Its
     // offscreen scene never reads the overlay. Menu frames have no such drain.
@@ -1744,7 +1800,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
 #else
     vita2d_wait_rendering_done();
 #endif
-    if (!Resize(s.overlay,layer.width(),layer.height())) {
+    if (!Resize(s.overlay,layer->width(),layer->height())) {
 #ifdef SK_VITA_GXM_DIRECT
         if (s.displaySceneOpen) {
             vita2d_end_drawing();
@@ -1767,9 +1823,9 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
     const unsigned overlayH = vita2d_texture_get_height(s.overlay.get());
     for (unsigned y = 0; y < overlayH; ++y) {
         auto* out = reinterpret_cast<uint32_t*>(overlayData + y * overlayStride);
-        const uint16_t* src = layer.Row(y);
+        const uint16_t* src = layer->Row(y);
         if (coveredHud) {
-            const uint8_t* coverage = layer.CoverageRow(y);
+            const uint8_t* coverage = layer->CoverageRow(y);
             unsigned any = 0;
             for (unsigned x = 0; x < overlayW; ++x) any |= coverage[x];
             if (!any) {
@@ -1780,7 +1836,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
                 out[x] = coverage[x] ? Color565(src[x]) : 0u;
         } else {
             const uint16_t* und =
-                under ? under->Data() + static_cast<size_t>(y) * layer.width() : nullptr;
+                under ? under->Data() + static_cast<size_t>(y) * layer->width() : nullptr;
             if (und && std::memcmp(src, und, overlayW * sizeof(uint16_t)) == 0) {
                 std::memset(out, 0, overlayW * sizeof(uint32_t));
                 continue;
@@ -1789,19 +1845,35 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
                 out[x] = und && src[x] == und[x] ? 0u : Color565(src[x]);
         }
     }
-#if defined(SK_VITA_GXM_DIRECT)
-    const auto overlayReady = State::Clock::now();
-#elif defined(SK_VITA_GXM_HD)
-    // The display samples the resolved scene and reuses the shared vertex pool.
-#ifdef SK_VITA_GXM_OPAQUE_MODELS
-    const auto resolveStart = State::OpaqueClock::now();
+        // Begin's half ends here: the overlay is written. A deferred frame
+        // waits for PresentEnd, which the next frame calls after its
+        // record; without deferral the display half below runs in this
+        // same call, exactly as the single-function present did.
+        s.presentLayer = layer;
+        s.presentShowScene = showScene;
+        s.presentCoveredHud = coveredHud;
+#ifdef SK_VITA_GXM_DIRECT
+        s.overlayReady = State::Clock::now();
 #endif
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        s.resolveStart = State::OpaqueClock::now();
+#endif
+        s.pendingPresent = true;
+        if (s.deferPresent && showScene) return true;
+        s.pendingPresent = false;
+    } else {
+        if (!s.pendingPresent) return true;
+        s.pendingPresent = false;
+    }
+    // The display half: drain the GPU, record the display, swap.
+#if defined(SK_VITA_GXM_HD)
+    // The display samples the resolved scene and reuses the shared vertex pool.
     if (showScene) vita2d_wait_rendering_done();
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     const auto resolveDone = State::OpaqueClock::now();
 #endif
 #endif
-    const auto v=FitPreservingAspect(960,544,layer.width(),layer.height());
+    const auto v=FitPreservingAspect(960,544,s.presentLayer->width(),s.presentLayer->height());
 #ifdef SK_VITA_GXM_DIRECT
     // Draw has already recorded the world using this pool. The HUD is
     // appended to that scene, so its vertices remain live through EndScene.
@@ -1863,8 +1935,8 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
     if (showScene && s.drawReady) {
         const auto done = State::OpaqueClock::now();
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
-        MeasureFrameStage(FrameStage::Overlay, resolveStart - presentStart);
-        MeasureFrameStage(FrameStage::ResolveWait, resolveDone - resolveStart);
+        MeasureFrameStage(FrameStage::Overlay, s.resolveStart - s.presentStart);
+        MeasureFrameStage(FrameStage::ResolveWait, resolveDone - s.resolveStart);
         MeasureFrameStage(FrameStage::Composite, hudDone - resolveDone);
         MeasureFrameStage(FrameStage::DisplayEnd, endScene - hudDone);
         MeasureFrameStage(FrameStage::Swap, done - endScene);
@@ -1872,8 +1944,8 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
 #endif
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
-        s.frameTiming.overlayMs = ms(resolveStart - presentStart);
-        s.frameTiming.resolveWaitMs = ms(resolveDone - resolveStart);
+        s.frameTiming.overlayMs = ms(s.resolveStart - s.presentStart);
+        s.frameTiming.resolveWaitMs = ms(resolveDone - s.resolveStart);
         s.frameTiming.compositeMs = ms(hudDone - resolveDone);
         s.frameTiming.displayEndMs = ms(endScene - hudDone);
         s.frameTiming.swapMs = ms(done - endScene);
@@ -1881,8 +1953,8 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
 #endif
         if (s.lastPresent != State::OpaqueClock::time_point{}) {
             if (!s.frames) s.statsStart = s.lastPresent;
-            s.frameStages[3] = ms(resolveStart - presentStart);
-            s.frameStages[4] = ms(resolveDone - resolveStart);
+            s.frameStages[3] = ms(s.resolveStart - s.presentStart);
+            s.frameStages[4] = ms(resolveDone - s.resolveStart);
             s.frameStages[5] = ms(hudDone - resolveDone);
             s.frameStages[6] = ms(endScene - hudDone);
             s.frameStages[7] = ms(done - endScene);
@@ -1905,7 +1977,7 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
             s.modelTris += s.frameModelTris;
             s.eligibleTris += s.frameEligibleTris;
             s.opaqueTris += s.frameOpaqueTris;
-            s.coveredFrames += coveredHud;
+            s.coveredFrames += s.presentCoveredHud;
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
             for (size_t i = 0; i < s.isolationTotals.size(); ++i)
                 s.isolationTotals[i].Add(s.isolationFrame[i]);
@@ -1982,8 +2054,8 @@ bool Present(const Backbuffer& layer, const Backbuffer* under, bool coveredHud) 
     if (showScene) {
         const auto done = State::Clock::now();
         const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-        s.stages[1] += ms(overlayReady - overlayStart);
-        s.stages[2] += ms(hudSubmitted - overlayReady);
+        s.stages[1] += ms(s.overlayReady - s.overlayStart);
+        s.stages[2] += ms(hudSubmitted - s.overlayReady);
         s.stages[3] += ms(sceneEnded - hudSubmitted);
         s.stages[4] += ms(done - sceneEnded);
         if (!s.statsFrames++) s.statsSince = done;
