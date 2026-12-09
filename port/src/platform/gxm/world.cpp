@@ -443,9 +443,9 @@ std::unique_ptr<State> state;
 uint32_t Color444(unsigned c, unsigned alpha = 255) {
     return RGBA8(((c >> 8) & 15)*17, ((c >> 4) & 15)*17, (c & 15)*17, alpha);
 }
-uint32_t Color565(unsigned c) {
+uint32_t Color565(unsigned c, unsigned alpha = 255) {
     unsigned r = c >> 11, g = (c >> 5) & 63, b = c & 31;
-    return RGBA8((r<<3)|(r>>2), (g<<2)|(g>>4), (b<<3)|(b>>2), 255);
+    return RGBA8((r<<3)|(r>>2), (g<<2)|(g>>4), (b<<3)|(b>>2), alpha);
 }
 template<class Pixel = uint32_t, class Fn>
 void Fill(vita2d_texture* tex, Fn pixel) {
@@ -1833,7 +1833,7 @@ static bool PresentPhase(const Backbuffer* layer, const Backbuffer* under, bool 
                 continue;
             }
             for (unsigned x = 0; x < overlayW; ++x)
-                out[x] = coverage[x] ? Color565(src[x]) : 0u;
+                out[x] = coverage[x] ? Color565(src[x], coverage[x]) : 0u;
         } else {
             const uint16_t* und =
                 under ? under->Data() + static_cast<size_t>(y) * layer->width() : nullptr;

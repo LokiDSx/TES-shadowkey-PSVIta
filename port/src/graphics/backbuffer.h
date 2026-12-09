@@ -88,6 +88,29 @@ public:
         BlitRegion(x, y, sprite, 0, sprite.width, /*blend=*/true);
     }
 
+    // M86's hit slash over a coverage-tracked HUD layer: the sprite's
+    // colour stored straight with `alpha` as its coverage, for an overlay
+    // pass that writes coverage as alpha. BlitBlend averages with the
+    // destination, which on a freshly cleared HUD layer is stale pixels
+    // rather than the scene the slash is meant to average into -- and the
+    // blend path marks no coverage at all, so the texels would not show.
+    void BlitPartial(int x, int y, const Sprite& sprite, uint8_t alpha) {
+        for (int sy = 0; sy < sprite.height; ++sy) {
+            int dy = y + sy;
+            if (dy < 0 || dy >= height_) continue;
+            auto* coverage = CoverageRow(dy);
+            auto* row = Row(dy);
+            for (int sx = 0; sx < sprite.width; ++sx) {
+                int dx = x + sx;
+                if (dx < 0 || dx >= width_) continue;
+                size_t si = static_cast<size_t>(sy) * sprite.width + static_cast<size_t>(sx);
+                if (!sprite.opaque[si]) continue;
+                row[dx] = sprite.pixels[si];
+                if (coverage) coverage[dx] = alpha;
+            }
+        }
+    }
+
     // Like Blit(), but only copies `srcW` source columns starting at
     // source column `srcX` -- the real HUD's own srcXOffset/clipRight
     // Blit_RLESprite parameters (docs/GRAPHICS_FORMAT.md's HUD section),

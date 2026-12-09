@@ -3593,7 +3593,19 @@ void RenderHud(sk::Backbuffer& backbuffer, const sk_bindings::PlayerExecutable& 
         if (hurt) {
             backbuffer.BlitRamped(lx, 162, *vitalsFrame, hurtRamp);
             const sk::Sprite* slash = sprites.GetSprite(kHurtOverlaySlot);
-            if (slash) backbuffer.BlitBlend(cx, 0, *slash);
+            if (slash) {
+                // On a coverage-tracked HUD layer there is no scene to
+                // average with, so the colour goes in straight and the
+                // 50% rides as coverage: the overlay writes coverage as
+                // alpha and the GPU averages the slash over its own scene,
+                // which is the RGB565 average the engine did in software.
+                // A plain Backbuffer (the software renderer's) keeps the
+                // original BlitBlend against the scene it just drew.
+                if (backbuffer.CoverageRow(0))
+                    backbuffer.BlitPartial(cx, 0, *slash, 128);
+                else
+                    backbuffer.BlitBlend(cx, 0, *slash);
+            }
         } else {
             backbuffer.Blit(lx, 162, *vitalsFrame);
         }
@@ -5921,7 +5933,7 @@ int main(int argc, char** argv) {
         const bool shareSceneGeometry = originalTarget || sceneLayout.wide();
 #endif
         auto* sharedGeometry = shareGxmGeometry && shareSceneGeometry &&
-            fastGxmEnabled && stack.player().hurtTimer() <= 0 &&
+            fastGxmEnabled &&
             (gpuUnderStale || gpuHud.width() != sceneLayout.width || gpuUnderValid)
             ? &preparation : nullptr;
 #endif
@@ -5982,8 +5994,12 @@ int main(int argc, char** argv) {
         double probeMs = 0.0;
         double probeTraversalMs = 0.0;
 #endif
-        // The hurt slash needs the software underlay for its RGB565 average.
-        const bool coveredHud = fastGxmEnabled && stack.player().hurtTimer() <= 0;
+        // The hurt slash used to drop out of the covered path for its
+        // RGB565 average against a software underlay re-rendered every
+        // hit frame; it now carries its 50% as coverage instead (see
+        // RenderHud), so a hit frame is an ordinary covered frame and the
+        // software underlay costs nothing.
+        const bool coveredHud = fastGxmEnabled;
         sk::Backbuffer& layer = coveredHud ? gpuHud : sceneLayer();
         sk::Backbuffer& nativeColumn =
             coveredHud ? (sceneLayout.wide() ? gpuHudColumn : gpuHud) : backbuffer;
