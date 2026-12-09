@@ -5262,7 +5262,7 @@ int main(int argc, char** argv) {
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
         zoneRenderer.cullDistantAzraModels = !distanceProbe.good();
         if (zoneRenderer.cullDistantAzraModels) {
-            sk::WriteRenderReport("Azra model distance enabled", 0, 0, " | 16 tiles plus model radius");
+            sk::WriteRenderReport("Azra model distance enabled", 0, 0, " | 10 tiles plus model radius");
         }
 #endif
     }

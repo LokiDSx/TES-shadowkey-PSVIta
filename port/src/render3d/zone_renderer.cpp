@@ -2764,7 +2764,11 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 float baseTileX = pe.x / kTileScale;
                 float baseTileY = pe.y / kTileScale;
                 if (limitModelDistance) {
-                    constexpr float kRangeTiles = 16.0f;
+                    // 10 tiles, down from 16: a typical model out at 16 is
+                    // a ~2 px dot the size cull drops anyway, while the
+                    // models pass is the record's model body -- the frame's
+                    // largest CPU stage.
+                    constexpr float kRangeTiles = 10.0f;
                     const float dx = baseTileX - camX;
                     const float dy = baseTileY - camY;
                     const float distanceSq = dx * dx + dy * dy;
