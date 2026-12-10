@@ -559,12 +559,19 @@ Zone::VisibilityTier VisibilityTierForFog(int fogPercent, bool extendRange,
     softCap = Zone::kVisibleSoftCap;
     hardCap = Zone::kVisibleHardCap;
     constexpr int kMaxSteps = 64;
+    constexpr int kMinDenseSteps = 10;
     const int base = tier.maxSteps;
     int steps = base;
     if (fogPercent < 100)
         steps = fogPercent <= 0 ? kMaxSteps : (base * 100 + fogPercent - 1) / fogPercent;
+    else if (fogPercent > 100)
+        // Denser fog pulls the drawn edge in behind the point it goes
+        // opaque -- the mirror of the arm above: at 200% everything past
+        // ~6 tiles is pure fog, so marching out to the base only rays and
+        // faces what the player cannot see. Adaptive fog walks here.
+        steps = (base * 100) / fogPercent;
     if (extendRange) steps += 2;
-    steps = std::clamp(steps, base, kMaxSteps);
+    steps = std::clamp(steps, fogPercent > 100 ? kMinDenseSteps : base, kMaxSteps);
     if (steps == base) return tier;
     tier.rayCount = tier.rayCount * steps / base;
     tier.angleStep = tier.angleStep * base / steps;
@@ -2387,6 +2394,14 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
 
     float camX = camera.x / kTileScale, camY = camera.y / kTileScale, camZ = camera.z / kTileScale;
     const bool limitModelDistance = cullDistantAzraModels && zone.name() == "azra";
+    // The fog goes opaque (FogLevel 15) at ~12 tiles at the default 100%
+    // density and the scalar scales with the percentage (FogScalar), so a
+    // denser fog hides models the range would still pay for: at 200% the
+    // opaque point is ~6 tiles out. At the default density the 10-tile cap
+    // is the smaller one and nothing changes.
+    float modelRangeTiles = 10.0f;
+    if (fogPercent > 100)
+        modelRangeTiles = std::min(modelRangeTiles, 1200.0f / static_cast<float>(fogPercent));
     float cosYaw = std::cos(camera.yaw), sinYaw = std::sin(camera.yaw);
     float cosPitch = std::cos(camera.pitch), sinPitch = std::sin(camera.pitch);
     // forward = (cosYaw, sinYaw, 0); right = (sinYaw, -cosYaw, 0); up = (0,0,1)
@@ -2767,8 +2782,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     // 10 tiles, down from 16: a typical model out at 16 is
                     // a ~2 px dot the size cull drops anyway, while the
                     // models pass is the record's model body -- the frame's
-                    // largest CPU stage.
-                    constexpr float kRangeTiles = 10.0f;
+                    // largest CPU stage. Tighter still under a denser fog
+                    // (modelRangeTiles above).
+                    const float kRangeTiles = modelRangeTiles;
                     const float dx = baseTileX - camX;
                     const float dy = baseTileY - camY;
                     const float distanceSq = dx * dx + dy * dy;

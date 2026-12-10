@@ -3896,6 +3896,86 @@ bool MakeVitaDataRoot() {
 }
 #endif
 
+// Adaptive fog -- opt-in with the empty `adaptive-fog` file in the data
+// root. While the smoothed frame rate sits under kFogFloorFps the
+// effective density walks up the shipped ladder (sk::kFogDensities), and
+// over kFogCeilFps it walks back down to the player's own setting, which
+// is never written back: the override only lives in
+// zoneRenderer.fogPercent, refreshed every frame. VisibilityTierForFog
+// pulls the visibility march in behind a denser fog's opaque point (see
+// there), so a step up really does cost fewer probe rays, faces and
+// models. The flag file is read on the Vita only; everywhere else this
+// stays disabled and returns the player's setting untouched.
+namespace {
+constexpr float kFogFloorFps = 25.0f;     // below this, thicken the fog
+constexpr float kFogCeilFps = 30.0f;      // above this, give the density back
+constexpr long long kFogStepDwellMs = 3000;  // minimum ms between steps
+
+struct AdaptiveFog {
+    bool enabled = false;
+    int percent = 100;      // current density, never below the player's
+    float emaMs = 0.0f;     // smoothed frame time
+    long long lastFrameMs = 0;
+    long long lastStepMs = 0;
+};
+AdaptiveFog g_adaptiveFog;
+
+// The next density on the shipped ladder in `direction`, never stepping
+// below the player's own setting. 0 when there is none.
+int NextFogDensity(int current, int playerPercent, bool up) {
+    int found = 0;
+    for (int density : sk::kFogDensities) {
+        if (up) {
+            if (density > current && (!found || density < found)) found = density;
+        } else if (density < current && density >= playerPercent &&
+                   (!found || density > found)) {
+            found = density;
+        }
+    }
+    return found;
+}
+
+// Once per rendered frame: smooth the frame time, then step the density
+// at most every kFogStepDwellMs. Returns the percent to hand the renderer.
+int UpdateAdaptiveFog(int playerPercent) {
+    AdaptiveFog& s = g_adaptiveFog;
+    if (!s.enabled) return playerPercent;
+    const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (!s.lastFrameMs) {
+        // First frame: start from the player's own density.
+        s.percent = playerPercent;
+        s.lastFrameMs = now;
+        s.lastStepMs = now;
+        return s.percent;
+    }
+    if (s.percent < playerPercent) s.percent = playerPercent;  // the player raised it
+    const long long dt = now - s.lastFrameMs;
+    s.lastFrameMs = now;
+    // The 5 ms floor drops a same-frame second call (a GPU path that fell
+    // through to the software one) so it cannot drag the average down;
+    // the 1000 ms ceiling drops loading and menu gaps.
+    if (dt > 5 && dt < 1000)
+        s.emaMs = s.emaMs > 0 ? s.emaMs * 0.9f + static_cast<float>(dt) * 0.1f
+                              : static_cast<float>(dt);
+    if (s.emaMs <= 0 || now - s.lastStepMs < kFogStepDwellMs) return s.percent;
+    const float fps = 1000.0f / s.emaMs;
+    int step = 0;
+    if (fps < kFogFloorFps) step = NextFogDensity(s.percent, playerPercent, true);
+    else if (fps > kFogCeilFps) step = NextFogDensity(s.percent, playerPercent, false);
+    if (!step) return s.percent;
+    s.percent = step;
+    s.lastStepMs = now;
+#ifdef SK_VITA_RENDER_REPORT
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), " | fps %.1f | fog %d | player %d",
+                  static_cast<double>(fps), s.percent, playerPercent);
+    sk::WriteRenderReport("GXM adaptive fog", 0, 0, detail);
+#endif
+    return s.percent;
+}
+}  // namespace
+
 std::string UserDirectory() {
 #ifdef SK_VITA
     // No launcher to set SK_USER_DIR, and nothing beside the executable
@@ -5254,10 +5334,16 @@ int main(int argc, char** argv) {
         zoneRenderer.splitRender = splitProbe.good();
         std::ifstream sizeCullProbe(std::string(kVitaDataRoot) + "/no-gxm-size-cull");
         zoneRenderer.screenSizeCull = !sizeCullProbe.good();
+        std::ifstream adaptiveFogProbe(std::string(kVitaDataRoot) + "/adaptive-fog");
+        g_adaptiveFog.enabled = adaptiveFogProbe.good();
 #ifdef SK_VITA_RENDER_REPORT
         if (zoneRenderer.screenSizeCull) {
             sk::WriteRenderReport("GXM screen-size cull", 0, 0,
                                   " | enabled | drop under 2 px projected radius");
+        }
+        if (g_adaptiveFog.enabled) {
+            sk::WriteRenderReport("GXM adaptive fog", 0, 0,
+                                  " | on | floor 25 fps | ceiling 30 fps");
         }
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
         zoneRenderer.cullDistantAzraModels = !distanceProbe.good();
@@ -5902,7 +5988,7 @@ int main(int argc, char** argv) {
             sceneH = 544;
         }
 #endif
-        zoneRenderer.fogPercent = pc.fogPercent();
+        zoneRenderer.fogPercent = UpdateAdaptiveFog(pc.fogPercent());
 #ifdef SK_VITA_GXM_COMBINED_RENDER
         zoneRenderer.auditGpuTerrainRange = terrainAuditEnabled && gxmStart >= nextTerrainAudit;
 #ifdef SK_VITA_GXM_GROUND_RANGE
@@ -6389,7 +6475,7 @@ int main(int argc, char** argv) {
             return;
         }
         sk::Backbuffer& scene = beginScene();
-        zoneRenderer.fogPercent = pcSettings.settings().fogPercent();  // M123
+        zoneRenderer.fogPercent = UpdateAdaptiveFog(pcSettings.settings().fogPercent());  // M123
 #ifdef SK_VITA
         const auto rendT0 = std::chrono::steady_clock::now();
 #endif
