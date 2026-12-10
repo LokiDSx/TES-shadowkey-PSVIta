@@ -606,6 +606,13 @@ public:
         int sizeCulled = 0;      // placements screenSizeCull dropped
         int bodyRuns = 0;        // placements whose face loop ran
         int facesWalked = 0;     // model faces the loop looked at
+        // Diagnostics for the emit path, counted but never dropped: the
+        // screen-area sign split (a backface cull's yield and whether the
+        // windings agree at all) and the faces no pixel center falls in
+        // (a sub-pixel reject's yield).
+        int areaPos = 0;
+        int areaNeg = 0;
+        int tinyWouldDrop = 0;
     };
     struct Timings {
         double recordMs = 0.0;

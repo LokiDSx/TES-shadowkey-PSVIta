@@ -5570,6 +5570,9 @@ int main(int argc, char** argv) {
         double phModelXform = 0.0;
         double phBodyRuns = 0.0;
         double phFacesWalked = 0.0;
+        double phAreaPos = 0.0;
+        double phAreaNeg = 0.0;
+        double phTinyWouldDrop = 0.0;
         double phRest = 0.0;
         double phJobWall = 0.0;
 #endif
@@ -6387,6 +6390,9 @@ int main(int argc, char** argv) {
             windowStats.phModelXform += recPhases.modelXform;
             windowStats.phBodyRuns += recPhases.bodyRuns;
             windowStats.phFacesWalked += recPhases.facesWalked;
+            windowStats.phAreaPos += recPhases.areaPos;
+            windowStats.phAreaNeg += recPhases.areaNeg;
+            windowStats.phTinyWouldDrop += recPhases.tinyWouldDrop;
             windowStats.phRest += recPhases.rest;
             windowStats.phJobWall += recPhases.jobWall;
 #endif
@@ -6447,12 +6453,14 @@ int main(int argc, char** argv) {
                 // phases did not swallow a phase.
                 std::snprintf(detail, sizeof(detail),
                     " | model body %.2f | xform %.2f | face loop %.2f | rest %.2f |"
-                    " job wall %.2f | models %.0f | model faces %.0f",
+                    " job wall %.2f | models %.0f | model faces %.0f |"
+                    " area +%.0f -%.0f | tiny drop %.0f",
                     windowStats.phModelBody / n, windowStats.phModelXform / n,
                     (windowStats.phModelBody - windowStats.phModelXform) / n,
                     windowStats.phRest / n,
                     windowStats.phJobWall / n, windowStats.phBodyRuns / n,
-                    windowStats.phFacesWalked / n);
+                    windowStats.phFacesWalked / n, windowStats.phAreaPos / n,
+                    windowStats.phAreaNeg / n, windowStats.phTinyWouldDrop / n);
                 sk::WriteRenderReport("GXM record phases (ms/frame)", windowStats.frames,
                                       windowStats.phJobWall, detail);
                 // Does the pool actually run on every core? `jobs/wall` is the

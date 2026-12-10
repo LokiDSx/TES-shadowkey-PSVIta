@@ -1274,9 +1274,10 @@ void FillBillboard(Backbuffer& backbuffer, std::vector<float>& depthBuffer, cons
 // each band replays the list over its own rows. Replaying calls exactly the
 // rasterizer the direct sink would have, with exactly the values it would
 // have passed, so a band's pixels are the one-pass frame's pixels.
-#ifdef SK_VITA_CPU_MODEL_CACHE
 // A tiny model triangle often fits between all pixel centers. Use the
-// exact same affine edge evaluation as the Vita model rasterizer.
+// exact same affine edge evaluation as the Vita model rasterizer. Not
+// compiled away anymore: the frame's face loop counts how many faces this
+// would drop, as a diagnostic (the original-* variants always had it).
 bool TinyModelTriangleMayCover(const ProjectedVertex& a, const ProjectedVertex& b,
                                const ProjectedVertex& c, int width, int height) {
     const int minX = std::max(0, FloorToInt(std::min({a.sx, b.sx, c.sx})));
@@ -1302,8 +1303,6 @@ bool TinyModelTriangleMayCover(const ProjectedVertex& a, const ProjectedVertex& 
     }
     return false;
 }
-
-#endif
 
 struct ModelProjection {
     ViewVertex view;
@@ -1880,6 +1879,18 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         }
     }
     if (ph) phMid2 = PhClock::now();
+    // Count, never drop: what a backface cull and a sub-pixel reject would
+    // each save on this frame. The area sign is screen-space winding; the
+    // tiny test is the affine edge walk the model rasterizer uses.
+    const auto countEmit = [&](const ProjectedVertex& pa, const ProjectedVertex& pb,
+                               const ProjectedVertex& pc) {
+        if (!ph) return;
+        const float area = (pb.sx - pa.sx) * (pc.sy - pa.sy) -
+                           (pc.sx - pa.sx) * (pb.sy - pa.sy);
+        if (area < 0.0f) ++ph->areaNeg; else ++ph->areaPos;
+        if (!TinyModelTriangleMayCover(pa, pb, pc, sink.width(), sink.height()))
+            ++ph->tinyWouldDrop;
+    };
     for (const ModelFace& face : model.faces) {
         if (ph) ++ph->facesWalked;
         if (face.vA < 0 || face.vB < 0 || face.vC < 0 ||
@@ -1905,6 +1916,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                     triangle[i].u = (uv.u / 256.0f) * triangle[i].invW;
                     triangle[i].v = (uv.v / 256.0f) * triangle[i].invW;
                 }
+                countEmit(triangle[0], triangle[1], triangle[2]);
                 sink.ModelTriangle(triangle[0], triangle[1], triangle[2], model, skinIndex,
                                    asSkybox, objectIds, objectId, flashLevel, &zone);
                 continue;
@@ -1952,6 +1964,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                     cachedTriangle[i].v = vv3[i].v * cachedTriangle[i].invW;
                 }
             }
+            countEmit(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2]);
             sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
                                skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
             continue;
@@ -1968,6 +1981,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         ProjectedVertex pvc[4];
         for (int i = 0; i < clippedCount; ++i) pvc[i] = project(clipped[i]);
         for (int i = 1; i + 1 < clippedCount; ++i) {
+            countEmit(pvc[0], pvc[i], pvc[i + 1]);
             sink.ModelTriangle(pvc[0], pvc[i], pvc[i + 1], model, skinIndex, asSkybox, objectIds,
                                objectId, flashLevel, &zone);
         }
@@ -3043,6 +3057,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             m_Timings.phases.sizeCulled += phases[i].sizeCulled;
             m_Timings.phases.bodyRuns += phases[i].bodyRuns;
             m_Timings.phases.facesWalked += phases[i].facesWalked;
+            m_Timings.phases.areaPos += phases[i].areaPos;
+            m_Timings.phases.areaNeg += phases[i].areaNeg;
+            m_Timings.phases.tinyWouldDrop += phases[i].tinyWouldDrop;
         }
         return;
     }
