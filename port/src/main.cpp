@@ -38,6 +38,7 @@
 #include <string>
 #include <string_view>
 #ifdef SK_VITA
+#include <psp2/power.h>  // scePowerGet/SetArmClockFrequency
 #include <unordered_map>
 #endif
 #ifdef SK_VITA_INDEXED_MODEL_LOAD
@@ -3881,6 +3882,12 @@ void RenderBootScreen(sk::Backbuffer& backbuffer, sk::SpriteArchive& sprites,
 //                  it there rather than by editing this file
 //     shadowkey_port.log, *.set, *.sav, mp_host.txt   (written here)
 constexpr const char* kVitaDataRoot = "ux0:data/shadowkey";
+// The official top arm clock; 500 is an overclock only a plugin sets.
+constexpr int kVitaArmClockHz = 444;
+// Top of the firmware's own tables for the GPU and the crossbar (the bus
+// ships at its 222 top already); the OS default GPU clock is 111.
+constexpr int kVitaGpuClockHz = 222;
+constexpr int kVitaXbarClockHz = 166;
 
 // mkdir rather than std::filesystem::create_directories: the path carries
 // a Vita device prefix ("ux0:"), and a POSIX path walker would happily
@@ -5336,6 +5343,46 @@ int main(int argc, char** argv) {
         zoneRenderer.screenSizeCull = !sizeCullProbe.good();
         std::ifstream adaptiveFogProbe(std::string(kVitaDataRoot) + "/adaptive-fog");
         g_adaptiveFog.enabled = adaptiveFogProbe.good();
+        // The OS leaves titles on their stock arm clock (333 MHz is the
+        // usual reading) unless the title asks for more, so ask for the
+        // official 444 at startup -- only upwards, though: an overclock
+        // plugin's 500 reads back higher and is left alone. The empty
+        // `no-power-boost` file keeps the stock policy for an A/B.
+        std::ifstream powerBoostProbe(std::string(kVitaDataRoot) + "/no-power-boost");
+        const bool powerBoost = !powerBoostProbe.good();
+        const int armBefore = scePowerGetArmClockFrequency();
+        const int gpuBefore = scePowerGetGpuClockFrequency();
+        const int xbarBefore = scePowerGetGpuXbarClockFrequency();
+        int boostRet = 0, gpuRet = 0, xbarRet = 0;
+        if (powerBoost && armBefore < kVitaArmClockHz)
+            boostRet = scePowerSetArmClockFrequency(kVitaArmClockHz);
+        // The GPU ships at 111 MHz and the crossbar at 111 too; both go
+        // to the tops of the firmware tables, raise-only like the arm
+        // clock. The GXM draw and the resolve wait are the stages this
+        // buys.
+        if (powerBoost && gpuBefore < kVitaGpuClockHz)
+            gpuRet = scePowerSetGpuClockFrequency(kVitaGpuClockHz);
+        if (powerBoost && xbarBefore < kVitaXbarClockHz)
+            xbarRet = scePowerSetGpuXbarClockFrequency(kVitaXbarClockHz);
+#ifndef SK_VITA_RENDER_REPORT
+        (void)boostRet;
+        (void)gpuRet;
+        (void)xbarRet;
+#endif
+#ifdef SK_VITA_RENDER_REPORT
+        char power[256];
+        std::snprintf(power, sizeof(power),
+                      " | arm %d -> %d ret %d | bus %d | gpu %d -> %d ret %d |"
+                      " xbar %d -> %d ret %d | arm boost %s",
+                      armBefore, scePowerGetArmClockFrequency(), boostRet,
+                      scePowerGetBusClockFrequency(),
+                      gpuBefore, scePowerGetGpuClockFrequency(), gpuRet,
+                      xbarBefore, scePowerGetGpuXbarClockFrequency(), xbarRet,
+                      !powerBoost ? "off (no-power-boost)"
+                                  : (armBefore >= kVitaArmClockHz ? "skip (already there)"
+                                                                 : "on"));
+        sk::WriteRenderReport("GXM power clocks", 0, 0, power);
+#endif
 #ifdef SK_VITA_RENDER_REPORT
         if (zoneRenderer.screenSizeCull) {
             sk::WriteRenderReport("GXM screen-size cull", 0, 0,

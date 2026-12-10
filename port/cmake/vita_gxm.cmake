@@ -96,4 +96,4 @@ add_dependencies(shadowkey_port world_shaders)
 target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM SK_VITA_RENDER_REPORT)
 target_sources(shadowkey_port PRIVATE src/platform/gxm/world.cpp src/platform/sdl/render_report.cpp)
 target_link_libraries(shadowkey_port PRIVATE SceIofilemgr_stub vita2d SceDisplay_stub SceGxm_stub SceSysmodule_stub
-  SceCommonDialog_stub SceAppMgr_stub ScePgf_stub ScePvf_stub)
+  SceCommonDialog_stub SceAppMgr_stub ScePgf_stub ScePvf_stub ScePower_stub)
