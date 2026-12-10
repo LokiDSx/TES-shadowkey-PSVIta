@@ -600,9 +600,12 @@ public:
     // the check that the phases did not swallow a phase somewhere.
     struct RecordPhases {
         double modelBody = 0.0;  // model: faces -- transform, clip, emit
+        double modelXform = 0.0;  // model: placement matrix + view/proj only
         double rest = 0.0;       // everything else in the chunk
         double jobWall = 0.0;    // the chunks' durations, summed
         int sizeCulled = 0;      // placements screenSizeCull dropped
+        int bodyRuns = 0;        // placements whose face loop ran
+        int facesWalked = 0;     // model faces the loop looked at
     };
     struct Timings {
         double recordMs = 0.0;

@@ -1736,9 +1736,18 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         }
     }
     const auto phMid = ph ? PhClock::now() : PhClock::time_point{};
+    // Split point inside `modelBody`: the transform half (placement matrix,
+    // per-vertex view/projection) runs phMid -> phMid2, the face loop and
+    // its emit run phMid2 -> phAddBody. One extra clock read per model.
+    auto phMid2 = phMid;
     const auto phAddBody = [&] {
-        if (ph) ph->modelBody +=
-            std::chrono::duration<double, std::milli>(PhClock::now() - phMid).count();
+        if (!ph) return;
+        const auto now = PhClock::now();
+        ph->modelBody +=
+            std::chrono::duration<double, std::milli>(now - phMid).count();
+        ph->modelXform +=
+            std::chrono::duration<double, std::milli>(phMid2 - phMid).count();
+        ++ph->bodyRuns;
     };
 
     // M71 -- the placement transform, now `BuildRotationMatrix3x4`
@@ -1863,11 +1872,16 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         // No edge of a triangle can cross the near plane if all positions
         // are outside it. The old polygon clip returned no corners.
         if (!anyInFront) {
+            // Everything spent here was transform work; close the split at
+            // the same instant so modelXform takes the whole delta.
+            if (ph) phMid2 = PhClock::now();
             phAddBody();
             return;
         }
     }
+    if (ph) phMid2 = PhClock::now();
     for (const ModelFace& face : model.faces) {
+        if (ph) ++ph->facesWalked;
         if (face.vA < 0 || face.vB < 0 || face.vC < 0 ||
             face.vC >= model.vertsPerFrame || face.vB >= model.vertsPerFrame ||
             face.vA >= model.vertsPerFrame || face.uA < 0 || face.uB < 0 ||
@@ -3023,9 +3037,12 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         m_Timings.entityCount = static_cast<int>(entities.size());
         for (size_t i = 0; i < chunkCount; ++i) {
             m_Timings.phases.modelBody += phases[i].modelBody;
+            m_Timings.phases.modelXform += phases[i].modelXform;
             m_Timings.phases.rest += phases[i].rest;
             m_Timings.phases.jobWall += phases[i].jobWall;
             m_Timings.phases.sizeCulled += phases[i].sizeCulled;
+            m_Timings.phases.bodyRuns += phases[i].bodyRuns;
+            m_Timings.phases.facesWalked += phases[i].facesWalked;
         }
         return;
     }
