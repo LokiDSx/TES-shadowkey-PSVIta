@@ -3914,8 +3914,11 @@ bool MakeVitaDataRoot() {
 // models. The flag file is read on the Vita only; everywhere else this
 // stays disabled and returns the player's setting untouched.
 namespace {
-constexpr float kFogFloorFps = 25.0f;     // below this, thicken the fog
-constexpr float kFogCeilFps = 30.0f;      // above this, give the density back
+// The frame cap (Frame Rate = Original) sits at 25 fps, so the ceiling
+// has to stay under it: a capped frame reads as 25 with headroom to
+// spare, and at ceiling 30 the fog would never get its density back.
+constexpr float kFogFloorFps = 22.0f;     // below this, thicken the fog
+constexpr float kFogCeilFps = 24.0f;      // above this, give the density back
 constexpr long long kFogStepDwellMs = 3000;  // minimum ms between steps
 
 struct AdaptiveFog {
@@ -5389,8 +5392,10 @@ int main(int argc, char** argv) {
                                   " | enabled | drop under 2 px projected radius");
         }
         if (g_adaptiveFog.enabled) {
-            sk::WriteRenderReport("GXM adaptive fog", 0, 0,
-                                  " | on | floor 25 fps | ceiling 30 fps");
+            char fogFlag[80];
+            std::snprintf(fogFlag, sizeof(fogFlag), " | on | floor %.0f fps | ceiling %.0f fps",
+                          static_cast<double>(kFogFloorFps), static_cast<double>(kFogCeilFps));
+            sk::WriteRenderReport("GXM adaptive fog", 0, 0, fogFlag);
         }
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
         zoneRenderer.cullDistantAzraModels = !distanceProbe.good();
