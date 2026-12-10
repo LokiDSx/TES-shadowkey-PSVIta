@@ -3904,9 +3904,10 @@ bool MakeVitaDataRoot() {
 #endif
 
 // Adaptive fog -- opt-in with the empty `adaptive-fog` file in the data
-// root. While the smoothed frame rate sits under kFogFloorFps the
-// effective density walks up the shipped ladder (sk::kFogDensities), and
-// over kFogCeilFps it walks back down to the player's own setting, which
+// root. While the smoothed frame rate sits under kFogFloorFps on two
+// evaluations in a row, outside the post-load warmup, the effective
+// density walks up the shipped ladder (sk::kFogDensities), and over
+// kFogCeilFps it walks back down to the player's own setting, which
 // is never written back: the override only lives in
 // zoneRenderer.fogPercent, refreshed every frame. VisibilityTierForFog
 // pulls the visibility march in behind a denser fog's opaque point (see
@@ -3920,6 +3921,11 @@ namespace {
 constexpr float kFogFloorFps = 22.0f;     // below this, thicken the fog
 constexpr float kFogCeilFps = 24.0f;      // above this, give the density back
 constexpr long long kFogStepDwellMs = 3000;  // minimum ms between steps
+// After a loading or menu gap the first frames stream their zone in and
+// read far below the floor no matter what the zone costs steady-state, so
+// no up-step is taken for this long: a load must not ratchet the density
+// to the top of the ladder before the zone has settled.
+constexpr long long kFogWarmupMs = 8000;
 
 struct AdaptiveFog {
     bool enabled = false;
@@ -3927,6 +3933,8 @@ struct AdaptiveFog {
     float emaMs = 0.0f;     // smoothed frame time
     long long lastFrameMs = 0;
     long long lastStepMs = 0;
+    long long warmupUntilMs = 0;  // no up-steps before this instant
+    int upStrikes = 0;           // consecutive below-floor evaluations
 };
 AdaptiveFog g_adaptiveFog;
 
@@ -3957,6 +3965,7 @@ int UpdateAdaptiveFog(int playerPercent) {
         s.percent = playerPercent;
         s.lastFrameMs = now;
         s.lastStepMs = now;
+        s.warmupUntilMs = now + kFogWarmupMs;
         return s.percent;
     }
     if (s.percent < playerPercent) s.percent = playerPercent;  // the player raised it
@@ -3964,15 +3973,30 @@ int UpdateAdaptiveFog(int playerPercent) {
     s.lastFrameMs = now;
     // The 5 ms floor drops a same-frame second call (a GPU path that fell
     // through to the software one) so it cannot drag the average down;
-    // the 1000 ms ceiling drops loading and menu gaps.
+    // the 1000 ms ceiling drops loading and menu gaps -- and re-arms the
+    // warmup, because the frames after such a gap stream their zone in.
     if (dt > 5 && dt < 1000)
         s.emaMs = s.emaMs > 0 ? s.emaMs * 0.9f + static_cast<float>(dt) * 0.1f
                               : static_cast<float>(dt);
+    if (dt >= 1000) {
+        s.warmupUntilMs = now + kFogWarmupMs;
+        s.upStrikes = 0;
+    }
     if (s.emaMs <= 0 || now - s.lastStepMs < kFogStepDwellMs) return s.percent;
     const float fps = 1000.0f / s.emaMs;
     int step = 0;
-    if (fps < kFogFloorFps) step = NextFogDensity(s.percent, playerPercent, true);
-    else if (fps > kFogCeilFps) step = NextFogDensity(s.percent, playerPercent, false);
+    if (fps < kFogFloorFps) {
+        // One slow evaluation is a hitch (a streaming stall, a menu
+        // transition); two in a row is a slow zone, and only that thickens
+        // the fog. A hitch inside the warmup counts for neither.
+        if (now >= s.warmupUntilMs && ++s.upStrikes >= 2) {
+            step = NextFogDensity(s.percent, playerPercent, true);
+            s.upStrikes = 0;
+        }
+    } else {
+        s.upStrikes = 0;
+        if (fps > kFogCeilFps) step = NextFogDensity(s.percent, playerPercent, false);
+    }
     if (!step) return s.percent;
     s.percent = step;
     s.lastStepMs = now;
@@ -5392,9 +5416,12 @@ int main(int argc, char** argv) {
                                   " | enabled | drop under 2 px projected radius");
         }
         if (g_adaptiveFog.enabled) {
-            char fogFlag[80];
-            std::snprintf(fogFlag, sizeof(fogFlag), " | on | floor %.0f fps | ceiling %.0f fps",
-                          static_cast<double>(kFogFloorFps), static_cast<double>(kFogCeilFps));
+            char fogFlag[96];
+            std::snprintf(fogFlag, sizeof(fogFlag),
+                          " | on | floor %.0f fps | ceiling %.0f fps | warmup %.0f s",
+                          static_cast<double>(kFogFloorFps),
+                          static_cast<double>(kFogCeilFps),
+                          static_cast<double>(kFogWarmupMs) / 1000.0);
             sk::WriteRenderReport("GXM adaptive fog", 0, 0, fogFlag);
         }
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
@@ -5540,6 +5567,9 @@ int main(int argc, char** argv) {
         double recordSizeCulled = 0.0;
         // The chunks' own phase split (ZoneRenderer::RecordPhases), summed.
         double phModelBody = 0.0;
+        double phModelXform = 0.0;
+        double phBodyRuns = 0.0;
+        double phFacesWalked = 0.0;
         double phRest = 0.0;
         double phJobWall = 0.0;
 #endif
@@ -6354,6 +6384,9 @@ int main(int argc, char** argv) {
             windowStats.recordSizeCulled += recordTimings.phases.sizeCulled;
             const auto& recPhases = recordTimings.phases;
             windowStats.phModelBody += recPhases.modelBody;
+            windowStats.phModelXform += recPhases.modelXform;
+            windowStats.phBodyRuns += recPhases.bodyRuns;
+            windowStats.phFacesWalked += recPhases.facesWalked;
             windowStats.phRest += recPhases.rest;
             windowStats.phJobWall += recPhases.jobWall;
 #endif
@@ -6413,9 +6446,13 @@ int main(int argc, char** argv) {
                 // would take over; `job wall` against the pool line says the
                 // phases did not swallow a phase.
                 std::snprintf(detail, sizeof(detail),
-                    " | model body %.2f | rest %.2f | job wall %.2f",
-                    windowStats.phModelBody / n, windowStats.phRest / n,
-                    windowStats.phJobWall / n);
+                    " | model body %.2f | xform %.2f | face loop %.2f | rest %.2f |"
+                    " job wall %.2f | models %.0f | model faces %.0f",
+                    windowStats.phModelBody / n, windowStats.phModelXform / n,
+                    (windowStats.phModelBody - windowStats.phModelXform) / n,
+                    windowStats.phRest / n,
+                    windowStats.phJobWall / n, windowStats.phBodyRuns / n,
+                    windowStats.phFacesWalked / n);
                 sk::WriteRenderReport("GXM record phases (ms/frame)", windowStats.frames,
                                       windowStats.phJobWall, detail);
                 // Does the pool actually run on every core? `jobs/wall` is the
