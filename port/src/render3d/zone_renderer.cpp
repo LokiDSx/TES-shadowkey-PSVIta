@@ -1322,9 +1322,22 @@ public:
     // M129: a sink that fills a GpuFrame (render3d/gpu_frame.h) -- the same
     // projected triangles, for a graphics card to rasterize. There is no
     // backbuffer and no depth plane on this side at all.
-    TriangleSink(GpuFrame& gpu, int width, int height, bool cacheModelProjection)
+    TriangleSink(GpuFrame& gpu, int width, int height, bool cacheModelProjection,
+                 bool subpixelReject = false)
         : backbuffer_(nullptr), depthBuffer_(nullptr), recording_(true), gpu_(&gpu),
-          width_(width), height_(height), cacheModelProjection_(cacheModelProjection) {}
+          width_(width), height_(height), cacheModelProjection_(cacheModelProjection),
+          subpixelReject_(subpixelReject) {}
+
+    // True when the emit for this sink must skip a face that covers no
+    // pixel centre (ZoneRenderer::subpixelModelReject). Only the GpuFrame
+    // sink ever answers true: the software and probe sinks rasterize the
+    // face themselves and keep the record the bands replay.
+    bool rejectsSubpixelFaces() const { return subpixelReject_; }
+
+    // Faces this sink dropped for covering no pixel centre (zero unless
+    // rejectsSubpixelFaces()). The render report prints it next to the
+    // `tiny drop` counter so the two can be checked against each other.
+    int subpixelDropped() const { return subpixelDropped_; }
 
     TriangleSink(int width, int height, float* probeDepth, uint8_t* probeIds)
         : backbuffer_(nullptr), depthBuffer_(nullptr), recording_(false),
@@ -1427,6 +1440,17 @@ public:
             return;
         }
         if (gpu_) {
+            // Same edge walk countEmit scores as `tiny drop`: the face
+            // covers no pixel centre, so the GPU rasterizer would paint
+            // nothing for it while its vertices still cost a staged-pack
+            // slot and a slice of the GXM draw. Opt-in (see the flag's
+            // header comment) so the reference smoke frames stay byte-for-
+            // byte identical with it off.
+            if (subpixelReject_ &&
+                !TinyModelTriangleMayCover(a, b, c, width_, height_)) {
+                ++subpixelDropped_;
+                return;
+            }
             GpuBatch& batch = GpuBatchFor(asSkybox ? GpuBatch::Kind::Sky : GpuBatch::Kind::Model,
                                           &model, skinIndex, asSkybox ? -1 : flashLevel);
             GpuEmit(batch, a, 0);
@@ -1600,6 +1624,8 @@ private:
     bool recording_;
     GpuFrame* gpu_ = nullptr;  // M129
     bool cacheModelProjection_ = false;
+    bool subpixelReject_ = false;
+    int subpixelDropped_ = 0;
     bool preparedRaster_ = false;
     bool resolveModelPositions_ = false;
     std::vector<ModelProjection> modelProjection_;
@@ -2939,7 +2965,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             part.Clear();
             const size_t vertexCapacity = part.vertices.capacity();
             const size_t batchCapacity = part.batches.capacity();
-            TriangleSink sink(part, targetWidth, targetHeight, cacheGpuModelProjection);
+            TriangleSink sink(part, targetWidth, targetHeight, cacheGpuModelProjection,
+                              subpixelModelReject);
             if (i < faceChunks) {
                 submitAll(sink, faces.size() * i / faceChunks, faces.size() * (i + 1) / faceChunks,
                           0, 0, /*tail=*/false, &ph);
@@ -2950,6 +2977,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             } else {
                 submitAll(sink, 0, 0, 0, 0, /*tail=*/true, &ph);
             }
+            ph.subpixelDropped = sink.subpixelDropped();
             capacityGrowths[i] = static_cast<unsigned>(part.vertices.capacity() > vertexCapacity) +
                                  static_cast<unsigned>(part.batches.capacity() > batchCapacity);
             ph.jobWall = std::chrono::duration<double, std::milli>(
@@ -3060,6 +3088,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             m_Timings.phases.areaPos += phases[i].areaPos;
             m_Timings.phases.areaNeg += phases[i].areaNeg;
             m_Timings.phases.tinyWouldDrop += phases[i].tinyWouldDrop;
+            m_Timings.phases.subpixelDropped += phases[i].subpixelDropped;
         }
         return;
     }

@@ -5368,6 +5368,13 @@ int main(int argc, char** argv) {
         zoneRenderer.splitRender = splitProbe.good();
         std::ifstream sizeCullProbe(std::string(kVitaDataRoot) + "/no-gxm-size-cull");
         zoneRenderer.screenSizeCull = !sizeCullProbe.good();
+        // Sub-pixel reject: drop a model face that covers no pixel centre
+        // before it enters the GPU frame. Same edge walk the face loop's
+        // `tiny drop` counts (~a third of all faces in the split log), so
+        // the vertices never reach the staged pack or the GXM draw. The
+        // empty `no-gxm-subpixel-reject` file keeps every face for an A/B.
+        std::ifstream subpixelProbe(std::string(kVitaDataRoot) + "/no-gxm-subpixel-reject");
+        zoneRenderer.subpixelModelReject = !subpixelProbe.good();
         std::ifstream adaptiveFogProbe(std::string(kVitaDataRoot) + "/adaptive-fog");
         g_adaptiveFog.enabled = adaptiveFogProbe.good();
         // The OS leaves titles on their stock arm clock (333 MHz is the
@@ -5414,6 +5421,10 @@ int main(int argc, char** argv) {
         if (zoneRenderer.screenSizeCull) {
             sk::WriteRenderReport("GXM screen-size cull", 0, 0,
                                   " | enabled | drop under 2 px projected radius");
+        }
+        if (zoneRenderer.subpixelModelReject) {
+            sk::WriteRenderReport("GXM sub-pixel reject", 0, 0,
+                                  " | enabled | drop faces covering no pixel centre");
         }
         if (g_adaptiveFog.enabled) {
             char fogFlag[96];
@@ -5573,6 +5584,7 @@ int main(int argc, char** argv) {
         double phAreaPos = 0.0;
         double phAreaNeg = 0.0;
         double phTinyWouldDrop = 0.0;
+        double phSubpixelDropped = 0.0;
         double phRest = 0.0;
         double phJobWall = 0.0;
 #endif
@@ -6393,6 +6405,7 @@ int main(int argc, char** argv) {
             windowStats.phAreaPos += recPhases.areaPos;
             windowStats.phAreaNeg += recPhases.areaNeg;
             windowStats.phTinyWouldDrop += recPhases.tinyWouldDrop;
+            windowStats.phSubpixelDropped += recPhases.subpixelDropped;
             windowStats.phRest += recPhases.rest;
             windowStats.phJobWall += recPhases.jobWall;
 #endif
@@ -6400,7 +6413,7 @@ int main(int argc, char** argv) {
             if (duration >= std::chrono::seconds(5)) {
                 const double n = windowStats.frames;
                 const auto& ms = windowStats.stages;
-                char detail[216];
+                char detail[256];
                 std::snprintf(detail, sizeof(detail),
                     " | fps %.2f | geometry %.2f | GXM draw %.2f | probes/layer %.2f | HUD %.2f | present %.2f | covered %u | probes %u",
                     n / std::chrono::duration<double>(duration).count(), ms[0] / n, ms[1] / n,
@@ -6454,13 +6467,14 @@ int main(int argc, char** argv) {
                 std::snprintf(detail, sizeof(detail),
                     " | model body %.2f | xform %.2f | face loop %.2f | rest %.2f |"
                     " job wall %.2f | models %.0f | model faces %.0f |"
-                    " area +%.0f -%.0f | tiny drop %.0f",
+                    " area +%.0f -%.0f | tiny drop %.0f | sub drop %.0f",
                     windowStats.phModelBody / n, windowStats.phModelXform / n,
                     (windowStats.phModelBody - windowStats.phModelXform) / n,
                     windowStats.phRest / n,
                     windowStats.phJobWall / n, windowStats.phBodyRuns / n,
                     windowStats.phFacesWalked / n, windowStats.phAreaPos / n,
-                    windowStats.phAreaNeg / n, windowStats.phTinyWouldDrop / n);
+                    windowStats.phAreaNeg / n, windowStats.phTinyWouldDrop / n,
+                    windowStats.phSubpixelDropped / n);
                 sk::WriteRenderReport("GXM record phases (ms/frame)", windowStats.frames,
                                       windowStats.phJobWall, detail);
                 // Does the pool actually run on every core? `jobs/wall` is the

@@ -553,6 +553,16 @@ public:
     // Windows reference builds keep every placement the soft path draws.
     bool screenSizeCull = false;
 
+    // Drop a model face that fits between every pixel centre of the target
+    // before it enters the GPU frame: the rasterizer paints nothing for
+    // such a face (the face loop's `tiny drop` counts the same faces with
+    // the same edge walk), yet its three vertices still cost a slot in the
+    // staged pack and a slice of the GXM draw. Armed on the Vita (main.cpp)
+    // unless the empty `no-gxm-subpixel-reject` file sits in the data root;
+    // off by default so the Windows reference builds record every face the
+    // smoke tests compare against the software frame.
+    bool subpixelModelReject = false;
+
     // Experimental GXM scenery range, based on the frame's terrain extent.
     bool extendGpuTerrainRange = false;
     bool limitFoliageToTerrainRange = false;
@@ -613,6 +623,10 @@ public:
         int areaPos = 0;
         int areaNeg = 0;
         int tinyWouldDrop = 0;
+        // Faces the GPU sink actually dropped for it (subpixelModelReject);
+        // zero with the flag off, and otherwise meant to land on
+        // `tinyWouldDrop` -- the two run the same edge walk.
+        int subpixelDropped = 0;
     };
     struct Timings {
         double recordMs = 0.0;
