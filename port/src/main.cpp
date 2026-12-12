@@ -6494,12 +6494,26 @@ int main(int argc, char** argv) {
                 // Does the pool actually run on every core? `jobs/wall` is the
                 // average concurrency, `peak` the most jobs at once -- 1 there
                 // means the record's chunks were drained by one thread alone.
+                // The per-tag split says the same for each call site, so one
+                // line shows `pack` against `record` and which of them the
+                // frame is paying for.
                 const auto pool = sk::BandPool::Shared().TakeStats();
+                char tags[160] = "";
+                size_t tagLen = 0;
+                for (int i = 0; i < pool.tagCount; ++i) {
+                    const auto& t = pool.tags[i];
+                    const double wallMs = t.wallUs / 1000.0;
+                    const double x = t.wallUs ? static_cast<double>(t.jobUs) / t.wallUs : 0.0;
+                    const int wrote = std::snprintf(tags + tagLen, sizeof(tags) - tagLen,
+                                                    " | %s %.1f x%.2f", t.tag, wallMs, x);
+                    if (wrote <= 0 || static_cast<size_t>(wrote) >= sizeof(tags) - tagLen) break;
+                    tagLen += static_cast<size_t>(wrote);
+                }
                 std::snprintf(detail, sizeof(detail),
-                    " | runs %llu | wall %.1f ms | jobs %.1f ms | avg x%.2f | peak %d/%d | hw %u",
+                    " | runs %llu | wall %.1f ms | jobs %.1f ms | avg x%.2f | peak %d/%d | hw %u%s",
                     pool.runs, pool.wallUs / 1000.0, pool.jobUs / 1000.0,
                     pool.wallUs ? static_cast<double>(pool.jobUs) / pool.wallUs : 0.0,
-                    pool.peak, pool.threads, pool.hardware);
+                    pool.peak, pool.threads, pool.hardware, tags);
                 sk::WriteRenderReport("GXM band pool (ms/window)", windowStats.frames,
                                       pool.wallUs / 1000.0, detail);
 #endif

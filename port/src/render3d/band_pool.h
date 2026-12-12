@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -51,7 +52,17 @@ public:
     // Run durations, `jobUs` the sum of every job's own duration, and `peak`
     // the most jobs that ever ran at once. `jobUs / wallUs` is the average
     // concurrency, so a pool that only ever drains on the calling thread
-    // reads 1 here and up to `threads` when every core helps.
+    // reads 1 here and up to `threads` when every core helps. `tags` splits
+    // the same totals by the tag each Run was called with, so one line can
+    // say which call site cost what.
+    struct TagTotals {
+        const char* tag = nullptr;
+        unsigned long long runs = 0;
+        unsigned long long jobUs = 0;
+        unsigned long long wallUs = 0;
+    };
+    static constexpr int kMaxTags = 8;
+
     struct Stats {
         unsigned long long runs = 0;
         unsigned long long jobUs = 0;
@@ -59,6 +70,8 @@ public:
         int peak = 0;
         int threads = 0;
         unsigned hardware = 0;
+        int tagCount = 0;
+        TagTotals tags[kMaxTags] = {};
     };
     Stats TakeStats() {
         Stats s;
@@ -68,12 +81,33 @@ public:
         s.peak = peak_.exchange(0);
         s.threads = threadCount();
         s.hardware = std::thread::hardware_concurrency();
+        for (int i = 0; i < tagCount_; ++i) s.tags[s.tagCount++] = tags_[i];
+        tagCount_ = 0;
         return s;
     }
 
-    void Run(int count, const std::function<void(int)>& job) {
+    // The most recent Run's own split, for the caller that ran it: `jobUs`
+    // is every job's duration summed over the threads that ran them and
+    // `wallUs` that Run's wall, so `jobUs / wallUs` is its average thread
+    // count. TakeStats() does not touch it -- a caller can read it right
+    // after its own Run and leave the windowed totals alone.
+    struct LastRun {
+        unsigned long long jobUs = 0;
+        unsigned long long wallUs = 0;
+        int jobs = 0;
+    };
+    LastRun lastRun() const {
+        return {lastJobUs_.load(std::memory_order_relaxed),
+                lastWallUs_.load(std::memory_order_relaxed),
+                lastJobs_.load(std::memory_order_relaxed)};
+    }
+
+    // `tag` names the call site for the windowed totals; pass a string
+    // literal (it is kept as a pointer and merged by content).
+    void Run(int count, const std::function<void(int)>& job, const char* tag = nullptr) {
         if (count <= 0) return;
         const auto runStart = std::chrono::steady_clock::now();
+        const auto jobUsBefore = jobUs_.load(std::memory_order_relaxed);
         {
             // The job and counters are only ever written while no worker is
             // inside Drain -- a straggler from the last Run must be out
@@ -90,10 +124,38 @@ public:
         Drain();
         std::unique_lock<std::mutex> lock(mutex_);
         done_.wait(lock, [this] { return remaining_ == 0 && active_ == 0; });
-        wallUs_.fetch_add(static_cast<unsigned long long>(
+        const auto wallUs = static_cast<unsigned long long>(
             std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - runStart).count()));
+                std::chrono::steady_clock::now() - runStart).count());
+        const auto jobUs = jobUs_.load(std::memory_order_relaxed) - jobUsBefore;
+        wallUs_.fetch_add(wallUs);
         runs_.fetch_add(1);
+        // Both views of this Run land here, under the lock this tail already
+        // holds: the caller's own (lastRun) and the tag's slice of the
+        // windowed totals.
+        lastJobUs_.store(jobUs, std::memory_order_relaxed);
+        lastWallUs_.store(wallUs, std::memory_order_relaxed);
+        lastJobs_.store(count, std::memory_order_relaxed);
+        if (tag) {
+            TagTotals* slot = nullptr;
+            for (int i = 0; i < tagCount_; ++i) {
+                if (std::strcmp(tags_[i].tag, tag) == 0) { slot = &tags_[i]; break; }
+            }
+            if (!slot && tagCount_ < kMaxTags) {
+                slot = &tags_[tagCount_++];
+                // Fresh slot: TakeStats() only resets the count, so the
+                // counters start here rather than carrying the last window.
+                slot->tag = tag;
+                slot->runs = 0;
+                slot->jobUs = 0;
+                slot->wallUs = 0;
+            }
+            if (slot) {
+                ++slot->runs;
+                slot->jobUs += jobUs;
+                slot->wallUs += wallUs;
+            }
+        }
     }
 
     // One pool for the process, sized to the machine, created on first use
@@ -173,6 +235,12 @@ private:
     bool stop_ = false;
     std::atomic<unsigned long long> runs_{0}, jobUs_{0}, wallUs_{0};
     std::atomic<int> peak_{0}, concurrent_{0};
+    // The last Run's own split, and the per-tag slice of the windowed
+    // totals (both written under mutex_ in Run's tail).
+    std::atomic<unsigned long long> lastJobUs_{0}, lastWallUs_{0};
+    std::atomic<int> lastJobs_{0};
+    TagTotals tags_[kMaxTags] = {};
+    int tagCount_ = 0;
 };
 
 }  // namespace sk

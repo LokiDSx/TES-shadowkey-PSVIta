@@ -341,6 +341,11 @@ struct State {
     // uninstalled build from a rejected pack in the log.
     unsigned packAttempts = 0, packStaged = 0;
     double packPoolMs = 0;
+    // The pack Run's own split (band_pool lastRun): the summed job time
+    // against the wall says whether the pack really runs on the workers --
+    // `packJobMs / packPoolMs` is its average thread count.
+    double packJobMs = 0;
+    unsigned long long packVerts = 0, packJobs = 0;
     const char* packReject = "-";
 #endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
@@ -1009,7 +1014,7 @@ void PrepareGeometry(const GpuFrame& frame) {
 #endif
         for (unsigned j = 0; j < job.count; ++j)
             job.pack.Pack(dest[j], source[j], width, height);
-    });
+    }, "stage");
 
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     if (stage.indexed) {
@@ -1034,7 +1039,7 @@ void PrepareGeometry(const GpuFrame& frame) {
             auto* indices = stage.indices.get() + job.first;
             for (unsigned j = 0; j < job.count; ++j)
                 indices[j] = static_cast<uint16_t>(indices[j] + job.indexBase);
-        });
+        }, "rebase");
         stage.vertexCount = nextVertex;
     }
 #endif
@@ -1084,6 +1089,7 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
     const auto start = std::chrono::steady_clock::now();
     constexpr unsigned kJobVertexLimit = 1536;  // Keep every job triangle aligned.
     stage.jobs.clear();
+    unsigned long long packed = 0;
     for (size_t b = 0; b < frame.batches.size(); ++b) {
         const auto& batch = frame.batches[b];
         const VertexPackBatch pack(batch);
@@ -1095,9 +1101,12 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
                                                     : batch.firstVertex;
         const unsigned dstFirst = batch.firstVertex;
         const unsigned end = srcFirst + batch.vertexCount;
-        for (unsigned first = srcFirst; first < end; first += kJobVertexLimit)
-            stage.jobs.push_back({first, std::min(kJobVertexLimit, end - first), pack,
+        for (unsigned first = srcFirst; first < end; first += kJobVertexLimit) {
+            const unsigned count = std::min(kJobVertexLimit, end - first);
+            stage.jobs.push_back({first, count, pack,
                                   dstFirst + (first - srcFirst), part});
+            packed += count;
+        }
     }
     const float width = static_cast<float>(frame.width);
     const float height = static_cast<float>(frame.height);
@@ -1109,9 +1118,17 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
         Vertex* out = dest + job.dstFirst;
         for (unsigned j = 0; j < job.count; ++j)
             job.pack.Pack(out[j], source[j], width, height);
-    });
+    }, "pack");
     state->packPoolMs += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
+    if (!stage.jobs.empty()) {
+        // Read before anything else can run another Run: this pack's own
+        // job time, against the wall above, is its average thread count.
+        const auto last = BandPool::Shared().lastRun();
+        state->packJobMs += last.jobUs / 1000.0;
+        state->packVerts += packed;
+        state->packJobs += stage.jobs.size();
+    }
     state->packReject = "direct";
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     state->geometryStats.vertices = static_cast<unsigned>(frame.vertices.size());
@@ -2011,14 +2028,21 @@ static bool PresentPhase(const Backbuffer* layer, const Backbuffer* under, bool 
                 WriteRenderReport("GXM opaque A/B (ms/frame)", s.frames,
                                   t[0]+t[1]+t[2]+t[3]+t[4]+t[5]+t[6]+t[7], details);
 #ifdef SK_VITA_GXM_STAGED_PACK
-                char packDetail[160];
+                char packDetail[240];
+                const double packPoolFrame = s.packPoolMs / n;
+                const double packJobFrame = s.packJobMs / n;
                 std::snprintf(packDetail, sizeof(packDetail),
-                    " | fuse %s | staged %u/%u | pool %.2f ms/frame | last %s",
+                    " | fuse %s | staged %u/%u | pool %.2f ms/frame | job %.2f ms/frame"
+                    " | x%.2f | verts %.0f | jobs %.0f | last %s",
                     s.fuseVertexPack ? "on" : "off", s.packStaged, s.packAttempts,
-                    s.packPoolMs / n, s.packReject);
+                    packPoolFrame, packJobFrame,
+                    packPoolFrame > 0.0 ? packJobFrame / packPoolFrame : 0.0,
+                    s.packVerts / n, s.packJobs / n, s.packReject);
                 WriteRenderReport("GXM staged vertex pack", s.frames, 0, packDetail);
                 s.packStaged = s.packAttempts = 0;
                 s.packPoolMs = 0;
+                s.packJobMs = 0;
+                s.packVerts = s.packJobs = 0;
                 s.packReject = "-";
 #endif
 #endif

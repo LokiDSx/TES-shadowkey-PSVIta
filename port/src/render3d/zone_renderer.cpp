@@ -2995,7 +2995,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             ph.jobWall = std::chrono::duration<double, std::milli>(
                             std::chrono::steady_clock::now() - jobStart).count();
             ph.rest = ph.jobWall - ph.modelBody;
-        });
+        }, "record");
         size_t total = 0;
         const auto mergeStart = Clock::now();
         for (size_t i = 0; i < chunkCount; ++i) {
@@ -3149,7 +3149,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 submitAll(*chunks[i], 0, 0, entities.size() * e / entityChunks,
                           entities.size() * (e + 1) / entityChunks, /*tail=*/false, nullptr);
             }
-        });
+        }, "probe");
         float probeDepth[kProbeCount]{};
         uint8_t probeIds[kProbeCount]{};
         for (size_t i = 0; i < chunkCount; ++i) {
@@ -3250,7 +3250,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         } else {
             submitAll(sink, 0, 0, 0, 0, /*tail=*/true, nullptr);
         }
-    });
+    }, "swrecord");
     m_Timings.recordMs = msSince(frameStart);
     m_Timings.serialMs = serialMs;
     m_Timings.faceCount = static_cast<int>(faces.size());
@@ -3273,7 +3273,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         std::fill_n(m_ObjectIds.begin() + static_cast<std::ptrdiff_t>(first), count,
                     static_cast<uint8_t>(0));
         for (const auto& chunk : chunks) chunk->Replay(rows);
-    });
+    }, "bands");
     m_Timings.rasterMs = msSince(rasterStart);
 
 }
