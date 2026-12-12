@@ -68,8 +68,11 @@ struct Program {
                sceGxmShaderPatcherRegisterProgram(vita2d_get_shader_patcher(), data(), &id) == 0;
     }
 };
+// 52 bytes: position is Pack's CPU-projected x/y alone. world_v.cg forces
+// w to one and forms the depth (invW * 0.018) from uvw.z, so the stream
+// carries neither constant.
 struct Vertex {
-    float position[4], uvw[3], material[4], shading[4];
+    float position[2], uvw[3], material[4], shading[4];
 };
 constexpr unsigned kDrawVertexLimit = 65535;  // Whole triangles in the U16 draw.
 #ifdef SK_VITA_GXM_INDEXED_WORLD
@@ -160,13 +163,13 @@ Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) 
 #endif
     Vertex out{
 #ifdef SK_VITA_GXM_VS_TRANSFORM
-        // View-space raw (see GpuFrame): right, up, invW, packed depth.
-        // world_v.cg maps this to clip space; u/v stay raw for the
-        // shader's perspective divide. The depth slot keeps invW * 0.018
-        // so the hardware depth test is bit-for-bit what it was.
-        {v.x, v.y, v.invW, v.invW * 0.018f},
+        // View-space raw (see GpuFrame): right and up; invW rides uvw.
+        // world_v.cg maps this to clip space and forms the depth
+        // (invW * 0.018), so the hardware depth test is bit-for-bit
+        // what it was.
+        {v.x, v.y},
 #else
-        {2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
+        {2*v.x/width-1, 1-2*v.y/height},
 #endif
         {v.uOverW, v.vOverW, v.invW},
         {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
@@ -206,9 +209,9 @@ struct VertexPackBatch {
         out = {
 #ifdef SK_VITA_GXM_VS_TRANSFORM
             // View-space raw for world_v.cg; see PackVertex.
-            {v.x, v.y, v.invW, v.invW * 0.018f},
+            {v.x, v.y},
 #else
-            {2*v.x/width-1, 1-2*v.y/height, v.invW*0.018f, 1},
+            {2*v.x/width-1, 1-2*v.y/height},
 #endif
             {v.uOverW, v.vOverW, v.invW},
             {kind, model ? modelWidth : float(slot%16*128),
@@ -728,12 +731,13 @@ bool Init() {
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
     SceGxmVertexAttribute attrs[4]{};
     const char* names[] = {"position","sampleData","material","shade"};
-    const unsigned offsets[] = {0,4,7,11};
+    const unsigned offsets[] = {0,2,5,9};
+    const uint8_t components[] = {2,3,4,4};
     for (int i=0; ok && i<4; ++i) {
         auto* param = sceGxmProgramFindParameterByName(s.vert.data(),names[i]);
         if (!param) { ok=false; break; }
         attrs[i] = {0,static_cast<uint16_t>(offsets[i]*sizeof(float)),SCE_GXM_ATTRIBUTE_FORMAT_F32,
-                    static_cast<uint8_t>(i==1 ? 3 : 4),
+                    components[i],
                     static_cast<uint16_t>(sceGxmProgramParameterGetResourceIndex(param))};
     }
 #ifdef SK_VITA_GXM_VS_TRANSFORM
@@ -1429,17 +1433,19 @@ bool Draw(GpuFrame& frame) {
 #ifdef SK_VITA_GXM_VS_TRANSFORM
         // world_v.cg projects view space, so solve each NDC corner back:
         // with invW = 1, right = ndcX * width / (2*focalX) and up = ndcY
-        // * height / (2*focalY) land on this exact corner again. The
-        // depth slot stays zero, so the clear writes the depth it always
-        // wrote -- world vertices carry invW * 0.018 there instead.
+        // * height / (2*focalY) land on this exact corner again. That
+        // invW rides uvw.z; the shader's clear mark (mat.x < 0) keeps the
+        // depth the clear always wrote -- zero -- where world vertices
+        // get invW * 0.018.
         clear[i] = {{corners[i][0] * frame.width / (2.0f * frame.focalX),
-                     corners[i][1] * frame.height / (2.0f * frame.focalY),
-                     1.0f, 0.0f},
+                     corners[i][1] * frame.height / (2.0f * frame.focalY)},
                     {0, 0, 1}, {-1, 0, 0, 0},
                     {float(background & 255) / 255, float((background >> 8) & 255) / 255,
                      float((background >> 16) & 255) / 255, 1}};
 #else
-        clear[i] = {{corners[i][0], corners[i][1], 0, 1}, {0, 0, 1}, {-1, 0, 0, 0},
+        // uvw.z is zero, so the depth the shader forms (uvw.z * 0.018)
+        // stays the zero the clear has always written.
+        clear[i] = {{corners[i][0], corners[i][1]}, {0, 0, 0}, {-1, 0, 0, 0},
                     {float(background & 255) / 255, float((background >> 8) & 255) / 255,
                      float((background >> 16) & 255) / 255, 1}};
 #endif

@@ -1,10 +1,10 @@
 #ifdef SK_VITA_GXM_VS_TRANSFORM
-// The vertex-shader projection spike. position carries view space -- right,
-// up, 1/forward and the packed depth (invW * 0.018, zero for the fullscreen
-// clear) -- and these six uniforms are the screen center, 2/size and focal
-// length the CPU projection used to apply in world.cpp's Pack. u/v arrive in
-// raw texel units and are perspective-divided here exactly where Pack used
-// to pre-divide them.
+// The vertex-shader projection spike. position carries view space -- right
+// and up -- while uvw carries pre-divided u/v and invW; these six uniforms
+// are the screen center, 2/size and focal length the CPU projection used
+// to apply in world.cpp's Pack. The depth (invW * 0.018) is formed here,
+// and the fullscreen clear -- mat.x < 0, the mark the fragment shader
+// uses for it -- keeps the far depth it has always written.
 uniform float uCenterX;
 uniform float uCenterY;
 uniform float uScaleX;
@@ -12,24 +12,28 @@ uniform float uScaleY;
 uniform float uFocalX;
 uniform float uFocalY;
 
-void main(float4 position : POSITION, float3 sampleData : TEXCOORD0,
+void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
           float4 material : TEXCOORD1, float4 shade : TEXCOORD2,
           out float4 clipPosition : POSITION, out float3 uvw : TEXCOORD0,
           out float4 mat : TEXCOORD1, out float4 lighting : TEXCOORD2) {
-    float invW = position.z;
+    float invW = sampleData.z;
     float sx = uCenterX + position.x * uFocalX * invW;
     float sy = uCenterY - position.y * uFocalY * invW;
-    clipPosition = float4(sx * uScaleX - 1.0, 1.0 - sy * uScaleY, position.w, 1.0);
-    uvw = float3(sampleData.x * invW, sampleData.y * invW, invW);
+    float depth = material.x < 0.0 ? 0.0 : invW * 0.018;
+    clipPosition = float4(sx * uScaleX - 1.0, 1.0 - sy * uScaleY, depth, 1.0);
+    uvw = sampleData;
     mat = material;
     lighting = shade;
 }
 #else
-void main(float4 position : POSITION, float3 sampleData : TEXCOORD0,
+// Pack's projected x/y; the depth is the same invW * 0.018 it used to
+// store (uvw.z is invW, zero for the clear) and w is the constant one
+// the old layout kept in the stream.
+void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
           float4 material : TEXCOORD1, float4 shade : TEXCOORD2,
           out float4 clipPosition : POSITION, out float3 uvw : TEXCOORD0,
           out float4 mat : TEXCOORD1, out float4 lighting : TEXCOORD2) {
-    clipPosition = position;
+    clipPosition = float4(position, sampleData.z * 0.018, 1.0);
     uvw = sampleData;
     mat = material;
     lighting = shade;
