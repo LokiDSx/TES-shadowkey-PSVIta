@@ -2942,11 +2942,20 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         // window's average concurrency sat at 2.6 of 4 threads). Two surface
         // and four entity chunks per thread keep every job short enough for
         // the tail of the Run to still have help.
+        // The ranges are split by count, not by cost, so a chunk whose
+        // placements are all heavy models finishes long after its neighbours
+        // and the pool idles -- the record's average concurrency sat at 2.9
+        // of 4 threads where the pack's uniform jobs reach 3.7. Four face
+        // chunks and eight entity chunks per thread over divisors half as
+        // large keep a chunk's worst case nearer its average, at the price
+        // of more parts (a part still merges batches only with itself, so
+        // the extra parts cost their share of the batch list and nothing
+        // else).
         const size_t faceChunks =
-            std::min<size_t>(static_cast<size_t>(threads) * 2, std::max<size_t>(1, faces.size() / 32));
+            std::min<size_t>(static_cast<size_t>(threads) * 4, std::max<size_t>(1, faces.size() / 16));
         const size_t entityChunks =
-            models ? std::min<size_t>(static_cast<size_t>(threads) * 4,
-                                      std::max<size_t>(1, entities.size() / 8))
+            models ? std::min<size_t>(static_cast<size_t>(threads) * 8,
+                                      std::max<size_t>(1, entities.size() / 4))
                    : 0;
         const size_t chunkCount = faceChunks + entityChunks + 1;
         std::vector<GpuFrame> localParts;
@@ -2962,15 +2971,22 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             m_GpuWorkerZoneSerial = zoneSerial;
         }
         if (parts.size() < chunkCount) parts.resize(chunkCount);
-        std::array<unsigned, BandPool::kMaxSharedThreads * 6 + 1> capacityGrowths;
+        std::array<unsigned, BandPool::kMaxSharedThreads * 12 + 1> capacityGrowths;
         // One phase slot per chunk: jobs run concurrently, so each writes
         // only its own slot and the totals are summed after the Run.
-        std::array<RecordPhases, BandPool::kMaxSharedThreads * 6 + 1> phases{};
+        std::array<RecordPhases, BandPool::kMaxSharedThreads * 12 + 1> phases{};
         // Everything up to here is the serial head: the visibility march, the
         // ring, TILE_CULL, CollectFaces and the model resolution above.
         const double serialMs = msSince(frameStart);
         BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
-            const size_t i = static_cast<size_t>(c);
+            // Hand-out order only -- the parts keep the order the merge
+            // stitches them in, and every part is still written by exactly
+            // one job. The pool hands indices out 0,1,2,... though, and the
+            // tail (sky and billboards) is one job that cannot be split:
+            // dispatched last it began only after every other job had been
+            // picked up, so its work landed on the very end of the Run. It
+            // goes first now and runs alongside the rest.
+            const size_t i = c == 0 ? chunkCount - 1 : static_cast<size_t>(c) - 1;
             RecordPhases& ph = phases[i];
             const auto jobStart = std::chrono::steady_clock::now();
             GpuFrame& part = parts[i];
