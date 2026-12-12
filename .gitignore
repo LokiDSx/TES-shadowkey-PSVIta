@@ -72,9 +72,10 @@ __pycache__/
 # The out-of-source trees this project actually builds in (VS generator for
 # Windows, VitaSDK toolchain for the console) plus the safety copy of the
 # Vita tree. ~2 GB of objects, all regenerable from CMake, never shipped.
-/port/build-win/
-/port/build-vita/
-/port/build-vita-backup-running/
+# One pattern for every variant: build-win, build-vita, and the per-Vita-
+# variant trees (build-vita-tuned, -cull, -gxm, -gxmab, -backup-running,
+# -dist) so a new SK_VITA_VARIANT never shows up as untracked noise.
+/port/build-*/
 # M113: the shipping build's object tree and the folder it assembles for
 # zipping (port/build_dist.bat). Both are regenerable from that script.
 /port/build-dist/
