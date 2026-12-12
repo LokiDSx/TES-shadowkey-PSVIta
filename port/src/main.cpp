@@ -5443,7 +5443,7 @@ int main(int argc, char** argv) {
         if (g_adaptiveFog.enabled) {
             char fogFlag[96];
             std::snprintf(fogFlag, sizeof(fogFlag),
-                          " | on | floor %.0f fps | ceiling %.0f fps | warmup %.0f s",
+                          " | on | floor %.0f fps | ceiling %.1f fps | warmup %.0f s",
                           static_cast<double>(kFogFloorFps),
                           static_cast<double>(kFogCeilFps),
                           static_cast<double>(kFogWarmupMs) / 1000.0);
