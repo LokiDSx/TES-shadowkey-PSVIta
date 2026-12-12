@@ -1786,6 +1786,11 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
             std::chrono::duration<double, std::milli>(phMid2 - phMid).count();
         ++ph->bodyRuns;
     };
+    // The face-loop probe draws one face in 31 (see RecordPhases), so each
+    // sampled interval is stored scaled up to the frame it stands for.
+    const auto probeMs = [](PhClock::time_point end, PhClock::time_point begin) {
+        return std::chrono::duration<double, std::milli>(end - begin).count() * 31.0;
+    };
 
     // M71 -- the placement transform, now `BuildRotationMatrix3x4`
     // (0x10073a70) verbatim instead of the yaw-only special case that
@@ -1885,15 +1890,21 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         if (recordPositions && !recordPositions->empty()) {
             ModelViewPosition& entry = (*recordPositions)[index];
             if (!entry.ready) {
+                if (ph) ++ph->fills;
                 entry.view = toView(model.VertexAt(frameIndex, index));
                 entry.ready = true;
             }
             return entry.view;
         }
+        if (ph) ++ph->fills;
         return toView(model.VertexAt(frameIndex, index));
     };
 
     ModelProjection* cache = sink.BeginModelProjection(model);
+    if (ph && !cache) {
+        ++ph->noCacheModels;
+        ph->noCacheFaces += static_cast<int>(model.faces.size());
+    }
     const bool resolvedPositions = cache && sink.ResolveModelPositions();
     bool allPositionsInFront = resolvedPositions;
     if (resolvedPositions) {
@@ -1931,6 +1942,14 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
     };
     for (const ModelFace& face : model.faces) {
         if (ph) ++ph->facesWalked;
+        // One face in 31 carries a clock around the loop's three segments,
+        // scaled back up where the sample is stored (see RecordPhases). The
+        // stride is prime so a model whose face count repeats cannot line the
+        // samples up with the same corner of every instance.
+        const bool probeFace = ph && (ph->facesWalked % 31) == 0;
+        const PhClock::time_point probeT0 =
+            probeFace ? PhClock::now() : PhClock::time_point{};
+        PhClock::time_point probeT1{}, probeT2{};
         if (face.vA < 0 || face.vB < 0 || face.vC < 0 ||
             face.vC >= model.vertsPerFrame || face.vB >= model.vertsPerFrame ||
             face.vA >= model.vertsPerFrame || face.uA < 0 || face.uB < 0 ||
@@ -2002,9 +2021,17 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                     cachedTriangle[i].v = vv3[i].v * cachedTriangle[i].invW;
                 }
             }
+            if (probeFace) probeT1 = PhClock::now();
             countEmit(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2]);
+            if (probeFace) probeT2 = PhClock::now();
             sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
                                skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
+            if (probeFace) {
+                ph->probeHead += probeMs(probeT1, probeT0);
+                ph->probeCount += probeMs(probeT2, probeT1);
+                ph->probeEmit += probeMs(PhClock::now(), probeT2);
+                ++ph->probeSamples;
+            }
             continue;
         }
 
@@ -2013,15 +2040,34 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         // dropped whole, which made a model visibly vanish in chunks the
         // moment the player walked up to it.
         ViewVertex clipped[4];
+        if (ph) ++ph->clipFaces;
         int clippedCount = ClipNear(vv3, 3, clipped, 4);
-        if (clippedCount < 3) continue;
+        if (clippedCount < 3) {
+            if (probeFace) {
+                ph->probeHead += probeMs(PhClock::now(), probeT0);
+                ++ph->probeSamples;
+            }
+            continue;
+        }
 
         ProjectedVertex pvc[4];
         for (int i = 0; i < clippedCount; ++i) pvc[i] = project(clipped[i]);
+        if (probeFace) probeT1 = PhClock::now();
         for (int i = 1; i + 1 < clippedCount; ++i) {
+            if (probeFace) probeT2 = PhClock::now();
             countEmit(pvc[0], pvc[i], pvc[i + 1]);
+            const PhClock::time_point probeT3 =
+                probeFace ? PhClock::now() : PhClock::time_point{};
             sink.ModelTriangle(pvc[0], pvc[i], pvc[i + 1], model, skinIndex, asSkybox, objectIds,
                                objectId, flashLevel, &zone);
+            if (probeFace) {
+                ph->probeCount += probeMs(probeT3, probeT2);
+                ph->probeEmit += probeMs(PhClock::now(), probeT3);
+            }
+        }
+        if (probeFace) {
+            ph->probeHead += probeMs(probeT1, probeT0);
+            ++ph->probeSamples;
         }
     }
     phAddBody();
@@ -3117,6 +3163,14 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             m_Timings.phases.areaNeg += phases[i].areaNeg;
             m_Timings.phases.tinyWouldDrop += phases[i].tinyWouldDrop;
             m_Timings.phases.subpixelDropped += phases[i].subpixelDropped;
+            m_Timings.phases.noCacheModels += phases[i].noCacheModels;
+            m_Timings.phases.noCacheFaces += phases[i].noCacheFaces;
+            m_Timings.phases.clipFaces += phases[i].clipFaces;
+            m_Timings.phases.fills += phases[i].fills;
+            m_Timings.phases.probeHead += phases[i].probeHead;
+            m_Timings.phases.probeCount += phases[i].probeCount;
+            m_Timings.phases.probeEmit += phases[i].probeEmit;
+            m_Timings.phases.probeSamples += phases[i].probeSamples;
         }
         return;
     }

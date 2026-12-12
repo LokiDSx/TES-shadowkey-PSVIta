@@ -5601,6 +5601,15 @@ int main(int argc, char** argv) {
         double phSubpixelDropped = 0.0;
         double phRest = 0.0;
         double phJobWall = 0.0;
+        // The face-loop probe's paths and sampled segments (RecordPhases).
+        double phProbeHead = 0.0;
+        double phProbeCount = 0.0;
+        double phProbeEmit = 0.0;
+        double phProbeSamples = 0.0;
+        double phFills = 0.0;
+        double phClipFaces = 0.0;
+        double phNoCacheFaces = 0.0;
+        double phNoCacheModels = 0.0;
 #endif
 #ifdef SK_VITA_GXM_WORKER_GAMEPLAY_AB
         unsigned workerCapacityGrowths = 0;
@@ -6422,6 +6431,14 @@ int main(int argc, char** argv) {
             windowStats.phSubpixelDropped += recPhases.subpixelDropped;
             windowStats.phRest += recPhases.rest;
             windowStats.phJobWall += recPhases.jobWall;
+            windowStats.phProbeHead += recPhases.probeHead;
+            windowStats.phProbeCount += recPhases.probeCount;
+            windowStats.phProbeEmit += recPhases.probeEmit;
+            windowStats.phProbeSamples += recPhases.probeSamples;
+            windowStats.phFills += recPhases.fills;
+            windowStats.phClipFaces += recPhases.clipFaces;
+            windowStats.phNoCacheFaces += recPhases.noCacheFaces;
+            windowStats.phNoCacheModels += recPhases.noCacheModels;
 #endif
             const auto duration = presentDone - windowStats.since;
             if (duration >= std::chrono::seconds(5)) {
@@ -6491,6 +6508,23 @@ int main(int argc, char** argv) {
                     windowStats.phSubpixelDropped / n);
                 sk::WriteRenderReport("GXM record phases (ms/frame)", windowStats.frames,
                                       windowStats.phJobWall, detail);
+                // The face loop's own split: which path each face took
+                // (`clip` against `nocache` says how much of the loop runs
+                // without the projection cache), and a 1-in-31 sample of the
+                // loop's three segments scaled back to the frame -- the sum
+                // of `head/count/emit` should land near `face loop` above.
+                std::snprintf(detail, sizeof(detail),
+                    " | head %.2f | count %.2f | emit %.2f | samples %.0f | fills %.0f |"
+                    " clip %.0f | nocache %.0f of %.0f faces (%.0f models)",
+                    windowStats.phProbeHead / n, windowStats.phProbeCount / n,
+                    windowStats.phProbeEmit / n, windowStats.phProbeSamples / n,
+                    windowStats.phFills / n, windowStats.phClipFaces / n,
+                    windowStats.phNoCacheFaces / n, windowStats.phFacesWalked / n,
+                    windowStats.phNoCacheModels / n);
+                sk::WriteRenderReport("GXM face loop probe (ms/frame)", windowStats.frames,
+                                      windowStats.phProbeHead + windowStats.phProbeCount +
+                                          windowStats.phProbeEmit,
+                                      detail);
                 // Does the pool actually run on every core? `jobs/wall` is the
                 // average concurrency, `peak` the most jobs at once -- 1 there
                 // means the record's chunks were drained by one thread alone.

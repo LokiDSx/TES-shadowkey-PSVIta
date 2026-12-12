@@ -636,6 +636,28 @@ public:
         // zero with the flag off, and otherwise meant to land on
         // `tinyWouldDrop` -- the two run the same edge walk.
         int subpixelDropped = 0;
+        // Which path the model face loop took, counted but never dropped.
+        // `BeginModelProjection` refuses a model whose faces do not outnumber
+        // its vertices, and every face of such a model then runs ClipNear and
+        // projects three corners itself instead of reusing the cache --
+        // `noCacheFaces` is that share of `facesWalked`, `clipFaces` the
+        // faces that reached ClipNear on any model, and `fills` the lazy
+        // per-vertex transforms the loop performed.
+        int noCacheModels = 0;
+        int noCacheFaces = 0;
+        int clipFaces = 0;
+        int fills = 0;
+        // A 1-in-31 sample of the model face loop's three segments, scaled
+        // back up to per-frame milliseconds: `probeHead` is the loop head
+        // (index guard, cache fill, fetch and UV -- or ClipNear and the
+        // projection of a clipped face), `probeCount` the diagnostic
+        // countEmit, `probeEmit` the sink's ModelTriangle. Four clock reads
+        // per sampled face, so the sample stays a percent of the loop it
+        // measures; `probeSamples` is the sample size it ran over.
+        double probeHead = 0.0;
+        double probeCount = 0.0;
+        double probeEmit = 0.0;
+        int probeSamples = 0;
     };
     struct Timings {
         double recordMs = 0.0;
