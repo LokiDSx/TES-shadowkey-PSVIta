@@ -10,7 +10,35 @@
 
 #include "render3d/band_pool.h"
 
+#ifdef SK_VITA
+#include <psp2/kernel/processmgr.h>
+#endif
+
 namespace sk {
+
+// The clock every timing in this file reads. The device's
+// std::chrono::steady_clock::now() takes newlib's RTC path and costs
+// about 4.6 us a call; this file takes thousands a frame -- the
+// per-model phases, the face-loop probe, the model spans, the job walls
+// -- so that price sat inside the very windows being measured, some
+// 30 ms of CPU a frame. The kernel's process time is one syscall
+// returning microseconds: coarse enough for the millisecond reports,
+// cheap enough to sample. Off the device the standard clock stands in.
+#ifdef SK_VITA
+class RenderClock {
+public:
+    using rep = int64_t;
+    using period = std::micro;
+    using duration = std::chrono::duration<rep, period>;
+    using time_point = std::chrono::time_point<RenderClock, duration>;
+    static constexpr bool is_steady = true;
+    static time_point now() noexcept {
+        return time_point(duration(static_cast<rep>(sceKernelGetProcessTimeWide())));
+    }
+};
+#else
+using RenderClock = std::chrono::steady_clock;
+#endif
 
 // ---- M86: the hit-flash ramps and their timer ----
 //
@@ -1686,7 +1714,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
     // Chunk-phase instrumentation: `modelBody` times the face loop after
     // the placement matrix. Null `ph` -- every non-chunk caller -- skips
     // the clocks entirely.
-    using PhClock = std::chrono::steady_clock;
+    using PhClock = RenderClock;
     // M35: see kModelForwardYawOffset -- a model's forward is its local
     // +Z, so a heading measured from world +X needs a quarter turn taken
     // out of it before it can be used as a rotation of the local axes.
@@ -2201,6 +2229,20 @@ void ZoneRenderer::ReleaseGpuWorkerFrames() const {
     m_RetainedGpuWorkerBytes = 0;
 }
 
+// Prices one RenderClock read: the phases, the face-loop probe, the model
+// spans and the job walls take thousands a frame, so what the clock costs
+// lands inside the windows it measures (the device's steady_clock costs
+// about 4.6 us, RenderClock a fraction of one). Called from the render
+// report, outside every timed region.
+double ZoneRenderer::sampleClockReadUs() const {
+    RenderClock::rep sink = 0;
+    const auto t0 = RenderClock::now();
+    for (int i = 0; i < 256; ++i) sink = sink + RenderClock::now().time_since_epoch().count();
+    const auto t1 = RenderClock::now();
+    if (sink == 0) return -1.0;  // unreachable; keeps every read in the loop
+    return std::chrono::duration<double, std::micro>(t1 - t0).count() / 256.0;
+}
+
 void ZoneRenderer::RenderGpu(GpuFrame& frame, int width, int height, const Zone& zone,
                               const Camera& camera, const std::vector<PlacedEntity>& entities,
                               ModelArchive* models,
@@ -2260,7 +2302,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // in practice covers the frame -- the mesh is a closed dome around the
     // camera. (The colour is this port's own; `engine+0x630`'s value was
     // never traced.)
-    const auto frameStart = std::chrono::steady_clock::now();  // M126: lastTimings()
+    const auto frameStart = RenderClock::now();  // M126: lastTimings()
     const auto zoneSerial = zone.resourceSerial();
     if (m_GpuWorkerZone && (!reuseGpuWorkerFrames || m_GpuWorkerZone != &zone ||
                             m_GpuWorkerZoneSerial != zoneSerial)) {
@@ -2920,8 +2962,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 // past the pixel buffer.
                 int skin =
                     (pe.skinIndex >= 0 && pe.skinIndex < model->skinCount) ? pe.skinIndex : 0;
-                const auto modelStart = modelSpans ? std::chrono::steady_clock::now()
-                                                   : std::chrono::steady_clock::time_point{};
+                const auto modelStart = modelSpans ? RenderClock::now()
+                                                   : RenderClock::time_point{};
                 const uint32_t first = (modelSpans || range == AuditModel) ? sink.gpuVertexCount() : 0;
                 SubmitModel(sink, zone, *model, skin, baseTileX,
                             baseTileY, baseZ, camX, camY, camZ, cosYaw, sinYaw, cosPitch, sinPitch, focalX, focalY,
@@ -2935,7 +2977,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 if (range == AuditModel)
                     auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {
-                    const auto elapsed = std::chrono::steady_clock::now() - modelStart;
+                    const auto elapsed = RenderClock::now() - modelStart;
                     (*modelSpans)[entityIndex] = GpuModelSpan{
                         first, sink.gpuVertexCount() - first,
                         std::chrono::duration<double, std::milli>(elapsed).count()};
@@ -2972,7 +3014,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             cosPitch, sinPitch, focalX, focalY);
         }    };
 
-    using Clock = std::chrono::steady_clock;
+    using Clock = RenderClock;
     const auto msSince = [](Clock::time_point t) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
     };
@@ -3034,7 +3076,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             // goes first now and runs alongside the rest.
             const size_t i = c == 0 ? chunkCount - 1 : static_cast<size_t>(c) - 1;
             RecordPhases& ph = phases[i];
-            const auto jobStart = std::chrono::steady_clock::now();
+            const auto jobStart = RenderClock::now();
             GpuFrame& part = parts[i];
             part.Clear();
             const size_t vertexCapacity = part.vertices.capacity();
@@ -3055,7 +3097,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             capacityGrowths[i] = static_cast<unsigned>(part.vertices.capacity() > vertexCapacity) +
                                  static_cast<unsigned>(part.batches.capacity() > batchCapacity);
             ph.jobWall = std::chrono::duration<double, std::milli>(
-                            std::chrono::steady_clock::now() - jobStart).count();
+                            RenderClock::now() - jobStart).count();
             ph.rest = ph.jobWall - ph.modelBody;
         }, "record");
         size_t total = 0;

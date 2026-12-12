@@ -6513,14 +6513,16 @@ int main(int argc, char** argv) {
                 // without the projection cache), and a 1-in-31 sample of the
                 // loop's three segments scaled back to the frame -- the sum
                 // of `head/count/emit` should land near `face loop` above.
+                // `clock` prices one read of the renderer's clock: the
+                // sample is only as trustworthy as that number is small.
                 std::snprintf(detail, sizeof(detail),
                     " | head %.2f | count %.2f | emit %.2f | samples %.0f | fills %.0f |"
-                    " clip %.0f | nocache %.0f of %.0f faces (%.0f models)",
+                    " clip %.0f | nocache %.0f of %.0f faces (%.0f models) | clock %.2f us",
                     windowStats.phProbeHead / n, windowStats.phProbeCount / n,
                     windowStats.phProbeEmit / n, windowStats.phProbeSamples / n,
                     windowStats.phFills / n, windowStats.phClipFaces / n,
                     windowStats.phNoCacheFaces / n, windowStats.phFacesWalked / n,
-                    windowStats.phNoCacheModels / n);
+                    windowStats.phNoCacheModels / n, zoneRenderer.sampleClockReadUs());
                 sk::WriteRenderReport("GXM face loop probe (ms/frame)", windowStats.frames,
                                       windowStats.phProbeHead + windowStats.phProbeCount +
                                           windowStats.phProbeEmit,

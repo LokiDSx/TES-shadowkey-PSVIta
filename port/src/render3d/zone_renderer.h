@@ -687,6 +687,12 @@ public:
     };
     Timings lastTimings() const { return m_Timings; }
 
+    // The price of one read of the renderer's clock, in microseconds
+    // (zone_renderer.cpp's RenderClock). The report prints it next to the
+    // face-loop probe: a clock costing microseconds would sit inside the
+    // very windows it measures.
+    double sampleClockReadUs() const;
+
     // M130: the two terms of `SurfaceFace_BuildAndProject`'s per-vertex
     // light that M89 traced and left out. Both are added before the
     // [0x400, 0x3f00] clamp, to a vertex by the tile it belongs to:
