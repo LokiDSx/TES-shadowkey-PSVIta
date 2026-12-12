@@ -6504,7 +6504,12 @@ int main(int argc, char** argv) {
                     windowStats.phRest / n,
                     windowStats.phJobWall / n, windowStats.phBodyRuns / n,
                     windowStats.phFacesWalked / n, windowStats.phAreaPos / n,
-                    windowStats.phAreaNeg / n, windowStats.phTinyWouldDrop / n,
+                    windowStats.phAreaNeg / n,
+                    // With the sink scoring sub-pixel faces the loop's own
+                    // `tiny drop` stands at zero by construction (countEmit
+                    // skips the walk the sink already runs); the larger of
+                    // the two counters is the number either way.
+                    std::max(windowStats.phTinyWouldDrop, windowStats.phSubpixelDropped) / n,
                     windowStats.phSubpixelDropped / n);
                 sk::WriteRenderReport("GXM record phases (ms/frame)", windowStats.frames,
                                       windowStats.phJobWall, detail);

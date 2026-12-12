@@ -556,12 +556,13 @@ public:
 
     // Drop a model face that fits between every pixel centre of the target
     // before it enters the GPU frame: the rasterizer paints nothing for
-    // such a face (the face loop's `tiny drop` counts the same faces with
-    // the same edge walk), yet its three vertices still cost a slot in the
-    // staged pack and a slice of the GXM draw. Armed on the Vita (main.cpp)
-    // unless the empty `no-gxm-subpixel-reject` file sits in the data root;
-    // off by default so the Windows reference builds record every face the
-    // smoke tests compare against the software frame.
+    // such a face (the face loop's `tiny drop` reports the same faces --
+    // it only runs its own edge walk while this is off, since the sink
+    // scores them itself when it is on), yet its three vertices still cost
+    // a slot in the staged pack and a slice of the GXM draw. Armed on the
+    // Vita (main.cpp) unless the empty `no-gxm-subpixel-reject` file sits
+    // in the data root; off by default so the Windows reference builds
+    // record every face the smoke tests compare against the software frame.
     bool subpixelModelReject = false;
 
     // Walk the object probes (the five ids down the centre column the melee

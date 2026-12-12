@@ -1371,7 +1371,8 @@ public:
 
     // Faces this sink dropped for covering no pixel centre (zero unless
     // rejectsSubpixelFaces()). The render report prints it next to the
-    // `tiny drop` counter so the two can be checked against each other.
+    // `tiny drop` counter; while this sink scores, the loop's countEmit
+    // skips the same walk and the report shows this number for both.
     int subpixelDropped() const { return subpixelDropped_; }
 
     TriangleSink(int width, int height, float* probeDepth, uint8_t* probeIds,
@@ -1965,6 +1966,11 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         const float area = (pb.sx - pa.sx) * (pc.sy - pa.sy) -
                            (pc.sx - pa.sx) * (pb.sy - pa.sy);
         if (area < 0.0f) ++ph->areaNeg; else ++ph->areaPos;
+        // ModelTriangle walks this same edge whenever the sink rejects
+        // sub-pixel faces, so scoring it here too paid for a second edge
+        // walk on every face; the sink's own `sub drop` then carries the
+        // number, and the report prints the larger of the two counters.
+        if (sink.rejectsSubpixelFaces()) return;
         if (!TinyModelTriangleMayCover(pa, pb, pc, sink.width(), sink.height()))
             ++ph->tinyWouldDrop;
     };
