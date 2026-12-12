@@ -403,8 +403,11 @@ int main(int argc, char** argv) {
         return ids;
     };
     const auto renderProbes = [&](int width, const std::vector<sk::PlacedEntity>& targets,
-                                  bool cull) {
+                                  bool cull, bool parallel = true) {
+        const bool previous = renderer.parallelObjectProbes;
+        renderer.parallelObjectProbes = parallel;
         renderer.RenderObjectProbes(width, zone, camera, targets, &models, nullptr, cull);
+        renderer.parallelObjectProbes = previous;
         return readProbes();
     };
     const int width = sk::Backbuffer::kWidth;
@@ -425,6 +428,32 @@ int main(int argc, char** argv) {
     }
     Check(occludedProbe && renderProbes(width, occluded, true) == covered,
           "a zero-ID model blocks a previously visible actor probe in both paths");
+
+    // The same walk split over the worker pool. Twenty-four placements,
+    // which the pool cuts into three chunks, laid out so the merge has to
+    // make both of its decisions: chunk one puts an actor at 300 units up
+    // the column, chunk two holds a farther actor behind it and then a
+    // zero-ID model nearer than it, and chunk three is farther away still.
+    // The one-thread walk ends on the first actor's id -- the rejected actor
+    // never stamps and the nearer prop raises the depth without stamping --
+    // so the pooled walk has to take chunk two's depth while leaving the id
+    // where it found it.
+    std::vector<sk::PlacedEntity> column;
+    for (int i = 0; i < 24; ++i) {
+        sk::PlacedEntity placement = list[0];
+        const float distance = i < 8 ? 300.0f : i == 8 ? 900.0f : i == 9 ? 250.0f
+                                                    : i < 16 ? 1400.0f
+                                                             : 1600.0f;
+        placement.x = camera.x + distance;
+        placement.objectId = i == 9 ? 0 : (i == 8 ? 8 : (i < 8 ? 7 : 9));
+        column.push_back(placement);
+    }
+    const ProbeIds pooled = renderProbes(width, column, false);
+    Check(pooled == renderProbes(width, column, false, /*parallel=*/false),
+          "the worker-pool probe walk leaves the one-thread walk's five ids");
+    Check(pooled != ProbeIds{} &&
+              renderProbes(width, column, true) == renderProbes(width, column, true, false),
+          "and it agrees with the one-thread walk with model culling on too");
 
     auto near = list;
     camera.pitch = 0.15f;

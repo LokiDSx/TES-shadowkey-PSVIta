@@ -5378,6 +5378,13 @@ int main(int argc, char** argv) {
         // empty `no-gxm-subpixel-reject` file keeps every face for an A/B.
         std::ifstream subpixelProbe(std::string(kVitaDataRoot) + "/no-gxm-subpixel-reject");
         zoneRenderer.subpixelModelReject = !subpixelProbe.good();
+        // The probe walk runs on the worker pool: every chunk rasterizes its
+        // own five probes and the merge replays the chunks in submission
+        // order, so the ids the melee search reads are the one-thread
+        // walk's. The empty `no-gxm-probe-parallel` file keeps the
+        // single-threaded walk for an A/B.
+        std::ifstream probeParallelProbe(std::string(kVitaDataRoot) + "/no-gxm-probe-parallel");
+        zoneRenderer.parallelObjectProbes = !probeParallelProbe.good();
         std::ifstream adaptiveFogProbe(std::string(kVitaDataRoot) + "/adaptive-fog");
         g_adaptiveFog.enabled = adaptiveFogProbe.good();
         // The OS leaves titles on their stock arm clock (333 MHz is the
@@ -5429,6 +5436,10 @@ int main(int argc, char** argv) {
             sk::WriteRenderReport("GXM sub-pixel reject", 0, 0,
                                   " | enabled | drop faces covering no pixel centre");
         }
+        sk::WriteRenderReport("GXM probe traversal", 0, 0,
+                              zoneRenderer.parallelObjectProbes
+                                  ? " | worker pool"
+                                  : " | single thread (no-gxm-probe-parallel)");
         if (g_adaptiveFog.enabled) {
             char fogFlag[96];
             std::snprintf(fogFlag, sizeof(fogFlag),

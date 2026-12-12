@@ -564,6 +564,14 @@ public:
     // smoke tests compare against the software frame.
     bool subpixelModelReject = false;
 
+    // Walk the object probes (the five ids down the centre column the melee
+    // search reads) on the worker pool: each chunk rasterizes its own five
+    // probes and the merge replays the chunks in submission order, so the
+    // five ids are bit-for-bit the one-thread walk's. Armed by default; the
+    // empty `no-gxm-probe-parallel` file in the Vita data root (main.cpp)
+    // keeps the one-thread walk for an A/B.
+    bool parallelObjectProbes = true;
+
     // Experimental GXM scenery range, based on the frame's terrain extent.
     bool extendGpuTerrainRange = false;
     bool limitFoliageToTerrainRange = false;

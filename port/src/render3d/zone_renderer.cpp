@@ -968,7 +968,8 @@ void RasterizeModelTriangleT(Backbuffer* backbuffer, int width, float* depthBuff
                              const ProjectedVertex& c, const Model& model, int skinIndex,
                              bool asSkybox, uint8_t* objectIds,
                              uint8_t objectId, int flashLevel,
-                             const Zone* zone, bool preparedRaster = false) {
+                             const Zone* zone, bool preparedRaster = false,
+                             float* objectIdDepths = nullptr) {
     // M66: a model with no skin pixels has nothing to sample. Every texel
     // would come back as the chroma key anyway (Model::TexelAt returns
     // 0x0f0f for any out-of-range coordinate), so this changes nothing
@@ -1123,6 +1124,12 @@ void RasterizeModelTriangleT(Backbuffer* backbuffer, int width, float* depthBuff
             // another creature cannot be the one the melee search finds.
             if (objectIds != nullptr && objectId != 0) {
                 objectIds[static_cast<size_t>(depthIndex)] = objectId;
+                // The depth this stamp went in at. A later id-0 model may
+                // push `depthBuffer` further without touching the id, so a
+                // reader that has to replay chunks in submission order (the
+                // probe walk) needs to know how near the id itself was to
+                // tell whether that write would have been accepted at all.
+                if (objectIdDepths != nullptr) objectIdDepths[static_cast<size_t>(depthIndex)] = invW;
             }
             if constexpr (kProbes) continue;
             // M86: `Poly3D_RasterizeTextured_v8`'s replacement for the
@@ -1339,9 +1346,11 @@ public:
     // `tiny drop` counter so the two can be checked against each other.
     int subpixelDropped() const { return subpixelDropped_; }
 
-    TriangleSink(int width, int height, float* probeDepth, uint8_t* probeIds)
+    TriangleSink(int width, int height, float* probeDepth, uint8_t* probeIds,
+                 float* probeIdDepth = nullptr)
         : backbuffer_(nullptr), depthBuffer_(nullptr), recording_(false),
-          probeDepth_(probeDepth), probeIds_(probeIds), width_(width), height_(height) {}
+          probeDepth_(probeDepth), probeIds_(probeIds), probeIdDepth_(probeIdDepth),
+          width_(width), height_(height) {}
 
     uint32_t gpuVertexCount() const { return static_cast<uint32_t>(gpu_->vertices.size()); }
 
@@ -1432,10 +1441,12 @@ public:
         if (probeDepth_) {
             if (kNativeUsesFastRaster || width_ > Backbuffer::kWidth) {
                 RasterizeModelTriangleT<true, true>(nullptr, width_, probeDepth_, FullFrame(),
-                    a, b, c, model, skinIndex, false, probeIds_, objectId, -1, zone);
+                    a, b, c, model, skinIndex, false, probeIds_, objectId, -1, zone,
+                    /*preparedRaster=*/false, probeIdDepth_);
             } else {
                 RasterizeModelTriangleT<false, true>(nullptr, width_, probeDepth_, FullFrame(),
-                    a, b, c, model, skinIndex, false, probeIds_, objectId, -1, zone);
+                    a, b, c, model, skinIndex, false, probeIds_, objectId, -1, zone,
+                    /*preparedRaster=*/false, probeIdDepth_);
             }
             return;
         }
@@ -1631,6 +1642,7 @@ private:
     std::vector<ModelProjection> modelProjection_;
     float* probeDepth_ = nullptr;
     uint8_t* probeIds_ = nullptr;
+    float* probeIdDepth_ = nullptr;
     int width_ = 0, height_ = 0;
     std::vector<Command> commands_;
     std::vector<SurfaceTri> surfaces_;
@@ -3093,10 +3105,73 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         return;
     }
     if (objectProbes) {
-        float probeDepth[kProbeCount]{};
-        TriangleSink pick(targetWidth, height, probeDepth, m_ProbeObjectIds);
         const auto traversalStart = probeTraversalMs ? Clock::now() : Clock::time_point{};
-        submitAll(pick, 0, faces.size(), 0, entities.size(), /*tail=*/false, nullptr);
+        if (!parallelObjectProbes) {
+            // The one-thread walk this replaced, kept for an A/B -- see
+            // parallelObjectProbes in zone_renderer.h.
+            float probeDepth[kProbeCount]{};
+            TriangleSink pick(targetWidth, height, probeDepth, m_ProbeObjectIds);
+            submitAll(pick, 0, faces.size(), 0, entities.size(), /*tail=*/false, nullptr);
+            if (probeTraversalMs) *probeTraversalMs = msSince(traversalStart);
+            return;
+        }
+        // The probe pass is one column of five pixels, but it walks every
+        // face and every placement of the zone to find what covers them, so
+        // it costs nearly what a frame's record costs. Split it over the
+        // pool the way the record below is split: each chunk rasterizes into
+        // its own five depths, five ids and five id-depths, and the merge
+        // replays the chunks in submission order -- the order one sink would
+        // have seen them in -- so the five ids come out exactly where a
+        // single-threaded walk leaves them. See the merge for why the third
+        // array is needed.
+        const int threads = std::max(1, BandPool::Shared().threadCount());
+        const size_t faceChunks =
+            std::min<size_t>(static_cast<size_t>(threads) * 2, std::max<size_t>(1, faces.size() / 32));
+        const size_t entityChunks = models ? std::min<size_t>(static_cast<size_t>(threads) * 4,
+                                                              std::max<size_t>(1, entities.size() / 8))
+                                           : 0;
+        const size_t chunkCount = faceChunks + entityChunks;
+        std::vector<std::unique_ptr<TriangleSink>> chunks(chunkCount);
+        std::vector<std::array<float, kProbeCount>> chunkDepth(chunkCount);
+        std::vector<std::array<float, kProbeCount>> chunkIdDepth(chunkCount);
+        std::vector<std::array<uint8_t, kProbeCount>> chunkIds(chunkCount);
+        for (size_t i = 0; i < chunkCount; ++i) {
+            chunks[i] = std::make_unique<TriangleSink>(targetWidth, height, chunkDepth[i].data(),
+                                                       chunkIds[i].data(), chunkIdDepth[i].data());
+        }
+        BandPool::Shared().Run(static_cast<int>(chunkCount), [&](int c) {
+            const size_t i = static_cast<size_t>(c);
+            if (i < faceChunks) {
+                submitAll(*chunks[i], faces.size() * i / faceChunks,
+                          faces.size() * (i + 1) / faceChunks, 0, 0, /*tail=*/false, nullptr);
+            } else if (entityChunks) {
+                const size_t e = i - faceChunks;
+                submitAll(*chunks[i], 0, 0, entities.size() * e / entityChunks,
+                          entities.size() * (e + 1) / entityChunks, /*tail=*/false, nullptr);
+            }
+        });
+        float probeDepth[kProbeCount]{};
+        uint8_t probeIds[kProbeCount]{};
+        for (size_t i = 0; i < chunkCount; ++i) {
+            for (int p = 0; p < kProbeCount; ++p) {
+                // A chunk's writes are strictly nearer than its own last one
+                // (the rasterizer only writes on a pass), so `chunkDepth` is
+                // the chunk's maximum and `chunkIdDepth` the depth its last
+                // id-stamping write went in at. The chunk therefore
+                // contributes nothing while its maximum does not beat what
+                // the earlier chunks left; when it does, the depth moves to
+                // that maximum, and the id moves only if that stamp was
+                // itself accepted -- `chunkIdDepth > before` says it was.
+                // Faces stamp no id, so a chunk won by a wall leaves the id
+                // alone, exactly as one thread does when no model ever got
+                // past the walls.
+                const float before = probeDepth[p];
+                if (chunkDepth[i][p] <= before) continue;
+                if (chunkIdDepth[i][p] > before) probeIds[p] = chunkIds[i][p];
+                probeDepth[p] = chunkDepth[i][p];
+            }
+        }
+        std::copy(probeIds, probeIds + kProbeCount, m_ProbeObjectIds);
         if (probeTraversalMs) *probeTraversalMs = msSince(traversalStart);
         return;
     }
