@@ -155,11 +155,11 @@ enum : int {
 };
 #endif
 
-Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) {
+Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, float scaleX, float scaleY) {
     const unsigned slot = v.params & 255;
 #ifdef SK_VITA_GXM_VS_TRANSFORM
-    (void)width;
-    (void)height;
+    (void)scaleX;
+    (void)scaleY;
 #endif
     Vertex out{
 #ifdef SK_VITA_GXM_VS_TRANSFORM
@@ -169,7 +169,10 @@ Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, int width, int height) 
         // what it was.
         {v.x, v.y},
 #else
-        {2*v.x/width-1, 1-2*v.y/height},
+        // scaleX/scaleY are the frame's 2/width and 2/height, computed once
+        // per frame by the caller: one multiply each where the exact
+        // quotient cost a divide per vertex.
+        {v.x*scaleX-1, 1-v.y*scaleY},
 #endif
         {v.uOverW, v.vOverW, v.invW},
         {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
@@ -200,18 +203,18 @@ struct VertexPackBatch {
         }
     }
 
-    void Pack(Vertex& out, const GpuVertex& v, float width, float height) const {
+    void Pack(Vertex& out, const GpuVertex& v, float scaleX, float scaleY) const {
         const unsigned slot = v.params & 255;
 #ifdef SK_VITA_GXM_VS_TRANSFORM
-        (void)width;
-        (void)height;
+        (void)scaleX;
+        (void)scaleY;
 #endif
         out = {
 #ifdef SK_VITA_GXM_VS_TRANSFORM
             // View-space raw for world_v.cg; see PackVertex.
             {v.x, v.y},
 #else
-            {2*v.x/width-1, 1-2*v.y/height},
+            {v.x*scaleX-1, 1-v.y*scaleY},
 #endif
             {v.uOverW, v.vOverW, v.invW},
             {kind, model ? modelWidth : float(slot%16*128),
@@ -991,8 +994,8 @@ void PrepareGeometry(const GpuFrame& frame) {
         }
     }
 
-    const float width = static_cast<float>(frame.width);
-    const float height = static_cast<float>(frame.height);
+    const float scaleX = 2.0f / static_cast<float>(frame.width);
+    const float scaleY = 2.0f / static_cast<float>(frame.height);
     auto& pool = BandPool::Shared();
     pool.Run(static_cast<int>(stage.jobs.size()), [&](int i) {
         auto& job = stage.jobs[i];
@@ -1008,7 +1011,7 @@ void PrepareGeometry(const GpuFrame& frame) {
                 auto& entry = cache[VertexCacheSlot(vertex)];
                 if (!entry.source || !SameVertex(*entry.source, vertex)) {
                     entry = {&vertex, static_cast<uint16_t>(uniqueCount)};
-                    job.pack.Pack(dest[uniqueCount++], vertex, width, height);
+                    job.pack.Pack(dest[uniqueCount++], vertex, scaleX, scaleY);
                 }
                 indices[j] = entry.index;
             }
@@ -1017,7 +1020,7 @@ void PrepareGeometry(const GpuFrame& frame) {
         }
 #endif
         for (unsigned j = 0; j < job.count; ++j)
-            job.pack.Pack(dest[j], source[j], width, height);
+            job.pack.Pack(dest[j], source[j], scaleX, scaleY);
     }, "stage");
 
 #ifdef SK_VITA_GXM_INDEXED_WORLD
@@ -1112,8 +1115,8 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
             packed += count;
         }
     }
-    const float width = static_cast<float>(frame.width);
-    const float height = static_cast<float>(frame.height);
+    const float scaleX = 2.0f / static_cast<float>(frame.width);
+    const float scaleY = 2.0f / static_cast<float>(frame.height);
     BandPool::Shared().Run(static_cast<int>(stage.jobs.size()), [&](int i) {
         const auto& job = stage.jobs[i];
         const GpuVertex* source = frame.recordParts
@@ -1121,7 +1124,7 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
             : frame.vertices.data() + job.first;
         Vertex* out = dest + job.dstFirst;
         for (unsigned j = 0; j < job.count; ++j)
-            job.pack.Pack(out[j], source[j], width, height);
+            job.pack.Pack(out[j], source[j], scaleX, scaleY);
     }, "pack");
     state->packPoolMs += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
@@ -1323,8 +1326,8 @@ bool Draw(GpuFrame& frame) {
     auto* vertices = static_cast<Vertex*>(vita2d_pool_memalign(bytes ? bytes : sizeof(Vertex),16));
     if (!vertices) return false;
     auto packFrame = [&](auto fast) {
-        const float width = static_cast<float>(frame.width);
-        const float height = static_cast<float>(frame.height);
+        const float scaleX = 2.0f / static_cast<float>(frame.width);
+        const float scaleY = 2.0f / static_cast<float>(frame.height);
 #ifdef SK_VITA_GXM_INDEXED_WORLD
         if (s.useIndexedWorld) {
             auto* nextVertex = vertices;
@@ -1353,9 +1356,9 @@ bool Draw(GpuFrame& frame) {
                         if (!matches) {
                             entry = {&v, static_cast<uint16_t>(nextVertex - chunkVertices)};
                             if constexpr (decltype(fast)::value)
-                                pack.Pack(*nextVertex, v, width, height);
+                                pack.Pack(*nextVertex, v, scaleX, scaleY);
                             else
-                                *nextVertex = PackVertex(v, b, frame.width, frame.height);
+                                *nextVertex = PackVertex(v, b, scaleX, scaleY);
                             ++nextVertex;
                         }
                         *nextIndex++ = entry.index;
@@ -1372,9 +1375,9 @@ bool Draw(GpuFrame& frame) {
                 VertexPackBatch pack(b);
                 for (unsigned i = b.firstVertex; i < b.firstVertex + b.vertexCount; ++i) {
                     if constexpr (decltype(fast)::value)
-                        pack.Pack(vertices[i], frame.vertices[i], width, height);
+                        pack.Pack(vertices[i], frame.vertices[i], scaleX, scaleY);
                     else
-                        vertices[i] = PackVertex(frame.vertices[i], b, frame.width, frame.height);
+                        vertices[i] = PackVertex(frame.vertices[i], b, scaleX, scaleY);
                 }
             }
 #ifdef SK_VITA_GXM_INDEXED_WORLD
