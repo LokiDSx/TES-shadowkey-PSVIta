@@ -41,8 +41,14 @@ constexpr int kMaxRenderScale = 6;
 constexpr int kFrameRateOriginal = 25;
 constexpr int kFrameRateVSync = -1;
 constexpr int kFrameRateUnlimited = 0;
-constexpr int kFrameRates[] = {kFrameRateOriginal, kFrameRateVSync, 30,  60, 75, 120,
-                               144,                165,             240, kFrameRateUnlimited};
+// 22 is the cap the Vita build runs at: the device misses the original 25,
+// and a cap it holds reads steadier than one it falls short of. It sits
+// just under Original so the pacing (main.cpp's frameDue) interpolates the
+// same way, and the adaptive fog's ceiling stays below it (see there).
+constexpr int kFrameRates[] = {kFrameRateOriginal, 22,        kFrameRateVSync,
+                               30,                 60,        75,
+                               120,                144,       165,
+                               240,                kFrameRateUnlimited};
 constexpr int kFrameRateOptionCount =
     static_cast<int>(sizeof(kFrameRates) / sizeof(kFrameRates[0]));
 
@@ -195,10 +201,13 @@ public:
         kRowResolution = 0,
         kRowAspect = 1,
         kRowFrameRate = 2,
-        kRowFog = 3,        // M123
-        kRowMouseLook = 4,  // M125
-        kRowRenderer = 5,   // M129
-        kRowCount = 6
+        // Fog (M123) is no longer a row: the density stays in the file as
+        // the player's own floor, and the port's adaptive fog steps it
+        // from there (main.cpp's UpdateAdaptiveFog). Nothing on screen
+        // changes it.
+        kRowMouseLook = 3,  // M125
+        kRowRenderer = 4,   // M129
+        kRowCount = 5
     };
     int RowCount() const override { return kRowCount; }
 
@@ -220,7 +229,6 @@ private:
 std::string ResolutionValueText(int scale, int language);
 std::string FrameRateValueText(int fps, int language);
 std::string AspectValueText(int aspect, int language);
-std::string FogValueText(int percent, int language);
 std::string MouseLookValueText(int percent, int language);
 std::string RendererValueText(int renderer, int language);  // M129
 

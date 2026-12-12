@@ -3915,11 +3915,14 @@ bool MakeVitaDataRoot() {
 // models. The flag file is read on the Vita only; everywhere else this
 // stays disabled and returns the player's setting untouched.
 namespace {
-// The frame cap (Frame Rate = Original) sits at 25 fps, so the ceiling
-// has to stay under it: a capped frame reads as 25 with headroom to
-// spare, and at ceiling 30 the fog would never get its density back.
-constexpr float kFogFloorFps = 22.0f;     // below this, thicken the fog
-constexpr float kFogCeilFps = 24.0f;      // above this, give the density back
+// The frame cap is 22 fps (Frame Rate = 22, the Vita build's own choice),
+// so the ceiling has to stay under it: a capped frame reads as 22 with
+// headroom to spare, and at ceiling 24 the fog would never get its density
+// back. 21 is the floor (a zone that cannot hold 21 thickens the fog) and
+// 21.5 the ceiling (a zone that holds the cap gives the density back), so
+// the band between them -- a zone sitting at 21.0..21.5 -- is left alone.
+constexpr float kFogFloorFps = 21.0f;     // below this, thicken the fog
+constexpr float kFogCeilFps = 21.5f;      // above this, give the density back
 constexpr long long kFogStepDwellMs = 3000;  // minimum ms between steps
 // After a loading or menu gap the first frames stream their zone in and
 // read far below the floor no matter what the zone costs steady-state, so

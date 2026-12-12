@@ -20,19 +20,18 @@ struct Labels {
     const char* original;
     const char* unlimited;
     const char* aspect;  // M120
-    const char* fog;     // M123
-    const char* off;     // M123
+    const char* off;     // M125
     const char* mouseLook;  // M125
     const char* renderer;   // M129
     const char* page;       // M133: the Options row and the page title
 };
 constexpr Labels kLabels[] = {
-    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Fog", "Off", "Mouse Look", "Renderer", "Port Settings"},
-    {"Resoluci\xf3n", "Fotogramas", "Original", "Ilimitado", "Formato", "Niebla", "No", "Vista rat\xf3n", "Render", "Ajustes de PC"},
-    {"Aufl\xf6sung", "Bildrate", "Original", "Unbegrenzt", "Format", "Nebel", "Aus", "Mausblick", "Renderer", "PC-Einstellungen"},
-    {"R\xe9solution", "Images/s", "Originale", "Illimit\xe9", "Format", "Brouillard", "Non", "Vue souris", "Rendu", "Options PC"},
-    {"Risoluzione", "Fotogrammi", "Originale", "Illimitati", "Formato", "Nebbia", "No", "Visuale mouse", "Rendering", "Opzioni PC"},
-    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Fog", "Off", "Mouse Look", "Renderer", "Port Settings"},
+    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings"},
+    {"Resoluci\xf3n", "Fotogramas", "Original", "Ilimitado", "Formato", "No", "Vista rat\xf3n", "Render", "Ajustes de PC"},
+    {"Aufl\xf6sung", "Bildrate", "Original", "Unbegrenzt", "Format", "Aus", "Mausblick", "Renderer", "PC-Einstellungen"},
+    {"R\xe9solution", "Images/s", "Originale", "Illimit\xe9", "Format", "Non", "Vue souris", "Rendu", "Options PC"},
+    {"Risoluzione", "Fotogrammi", "Originale", "Illimitati", "Formato", "No", "Visuale mouse", "Rendering", "Opzioni PC"},
+    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings"},
 };
 
 const Labels& LabelsFor(int language) {
@@ -106,12 +105,6 @@ std::string FrameRateValueText(int fps, int language) {
     if (fps == kFrameRateVSync) return "V-Sync";
     if (fps == kFrameRateUnlimited) return LabelsFor(language).unlimited;
     return std::to_string(fps);
-}
-
-std::string FogValueText(int percent, int language) {
-    if (percent == kFogOriginal) return LabelsFor(language).original;
-    if (percent == 0) return LabelsFor(language).off;
-    return std::to_string(percent) + "%";
 }
 
 std::string MouseLookValueText(int percent, int language) {
@@ -215,7 +208,9 @@ bool PcSettingsStore::Save() const {
                  "# framerate: 25 = original, -1 = v-sync, 0 = unlimited, else frames a second\n"
                  "# aspect: 0 = original, -1 = auto (fill the window), else w*100+h "
                  "(1609 = 16:9)\n"
-                 "# fog: density in percent of the original, 100 = original, 0 = off\n"
+                 "# fog: density in percent of the original, 100 = original, 0 = off -- kept\n"
+                 "#      as the player's own floor; no menu row edits it, the port's\n"
+                 "#      adaptive fog steps it from here\n"
                  "# mouselook: mouse sensitivity in percent, 0 = off (the mouse only attacks)\n"
                  "# renderer: 0 = original (software), 1 = Direct3D 11, 2 = Direct3D 11 with "
                  "smooth textures\n"
@@ -239,9 +234,6 @@ std::string PcSettingsStore::RowText(int row, int language) const {
     if (row == kRowAspect) {
         return std::string(labels.aspect) + ": " + AspectValueText(settings_.aspect(), language);
     }
-    if (row == kRowFog) {
-        return std::string(labels.fog) + ": " + FogValueText(settings_.fogPercent(), language);
-    }
     if (row == kRowMouseLook) {
         return std::string(labels.mouseLook) + ": " +
                MouseLookValueText(settings_.mouseLookPercent(), language);
@@ -262,8 +254,6 @@ void PcSettingsStore::Cycle(int row, int delta) {
         settings_.frameRateIndex = Wrap(settings_.frameRateIndex + delta, kFrameRateOptionCount);
     } else if (row == kRowAspect) {
         settings_.aspectIndex = Wrap(settings_.aspectIndex + delta, kAspectOptionCount);
-    } else if (row == kRowFog) {
-        settings_.fogIndex = Wrap(settings_.fogIndex + delta, kFogOptionCount);
     } else if (row == kRowMouseLook) {
         settings_.mouseLookIndex = Wrap(settings_.mouseLookIndex + delta, kMouseLookOptionCount);
     } else if (row == kRowRenderer) {

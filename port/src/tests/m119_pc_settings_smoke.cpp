@@ -108,11 +108,13 @@ int main(int argc, char** argv) {
         Check(store.settings().resolutionScale() == 6 && store.RowText(0, 0) == "Resolution: 1056x1248",
               "and wraps backwards from Original to 1056x1248 (6x)");
         store.Cycle(2, 1);
-        Check(store.RowText(2, 0) == "Frame Rate: V-Sync", "Frame Rate steps Original -> V-Sync");
+        Check(store.RowText(2, 0) == "Frame Rate: 22", "Frame Rate steps Original -> 22");
+        store.Cycle(2, 1);
+        Check(store.RowText(2, 0) == "Frame Rate: V-Sync", "-> V-Sync");
         store.Cycle(2, 2);
         Check(store.settings().frameRate() == 60 && store.RowText(2, 0) == "Frame Rate: 60",
               "-> 30 -> 60");
-        store.Cycle(2, -4);
+        store.Cycle(2, -5);
         Check(store.RowText(2, 0) == "Frame Rate: Unlimited",
               "and wraps backwards past Original to Unlimited");
         store.Cycle(1, 1);
@@ -135,7 +137,7 @@ int main(int argc, char** argv) {
         std::remove(path.c_str());
         sk::PcSettingsStore writer(path);
         writer.Cycle(0, 3);  // 3x
-        writer.Cycle(2, 7);  // 165
+        writer.Cycle(2, 8);  // 165
         writer.Cycle(1, 4);  // 21:9 (from the Auto default)
         sk::PcSettingsStore reader(path);
         Check(reader.Load() && reader.settings().resolutionScale() == 3 &&
@@ -158,20 +160,21 @@ int main(int argc, char** argv) {
         // behaviour, and it round-trips by value.
         {
             sk::PcSettingsStore m;
+            const int mouseRow = sk::PcSettingsStore::kRowMouseLook;
             Check(m.settings().mouseLook() && m.settings().mouseLookPercent() == 100 &&
-                      m.RowText(4, 0) == "Mouse Look: 100%",
+                      m.RowText(mouseRow, 0) == "Mouse Look: 100%",
                   "Mouse Look defaults to on, 100%");
-            m.Cycle(4, 4);
-            Check(!m.settings().mouseLook() && m.RowText(4, 0) == "Mouse Look: Off" &&
-                      m.RowText(4, 2) == "Mausblick: Aus",
+            m.Cycle(mouseRow, 4);
+            Check(!m.settings().mouseLook() && m.RowText(mouseRow, 0) == "Mouse Look: Off" &&
+                      m.RowText(mouseRow, 2) == "Mausblick: Aus",
                   "-> 150% -> 200% -> 300% -> Off");
-            m.Cycle(4, -5);
+            m.Cycle(mouseRow, -5);
             Check(m.settings().mouseLookPercent() == 75 &&
                       std::fabs(m.settings().mouseLookRadiansPerCount() -
                                 sk::kMouseLookRadiansPerCount * 0.75f) < 1e-7f,
                   "and wraps backwards to 75%, scaling the sensitivity");
             sk::PcSettingsStore mw(path);
-            mw.Cycle(4, 4);  // Off
+            mw.Cycle(mouseRow, 4);  // Off
             sk::PcSettingsStore mr(path);
             Check(mr.Load() && !mr.settings().mouseLook(), "Off is written and reads back");
             std::remove(path.c_str());
@@ -324,23 +327,21 @@ int main(int argc, char** argv) {
         options->ActivateSelected();
         options->EnsureValidSelection();
         const auto& page = options->rows();
-        Check(options->portSettingsOpen() && page.size() == 10 && page[0].portRole == 3 &&
-                  RowLabel(page[0], strings) == "Port Settings" && page[9].portRole == 2 &&
-                  RowLabel(page[9], strings) == "Back" && options->selectedItem() == 3,
-              "Enter opens the page: title, spacer, six settings, spacer, Back; cursor on the first");
-        const int resRow = 2, aspectRow = 3, rateRow = 4, fogRow = 5, mouseRow = 6,
-                  rendererRow = 7;
+        Check(options->portSettingsOpen() && page.size() == 9 && page[0].portRole == 3 &&
+                  RowLabel(page[0], strings) == "Port Settings" && page[8].portRole == 2 &&
+                  RowLabel(page[8], strings) == "Back" && options->selectedItem() == 3,
+              "Enter opens the page: title, spacer, five settings, spacer, Back; cursor on the first");
+        const int resRow = 2, aspectRow = 3, rateRow = 4, mouseRow = 5, rendererRow = 6;
         Check(RowLabel(page[resRow], strings) == "Resolution: Original" &&
                   RowLabel(page[aspectRow], strings) == "Aspect Ratio: Auto" &&
                   RowLabel(page[rateRow], strings) == "Frame Rate: Original" &&
-                  RowLabel(page[fogRow], strings) == "Fog: Original" &&
                   RowLabel(page[mouseRow], strings) == "Mouse Look: 100%" &&
                   RowLabel(page[rendererRow], strings) == "Renderer: Original",
-              "the six rows read their defaults");
+              "the five rows read their defaults");
         // options.s's rows start at SetStartCoord's 0x32 and step 0xc; the
         // last must end above its footer text at y=195.
-        Check(0x32 + 9 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
-                                              std::to_string(0x32 + 9 * 0xc) + ")");
+        Check(0x32 + 8 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
+                                             std::to_string(0x32 + 8 * 0xc) + ")");
 
         options->ActivateSelected();
         Check(store.settings().resolutionScale() == sk::kResolutionAuto &&
@@ -357,9 +358,10 @@ int main(int argc, char** argv) {
         options->CycleSelectedCombo(1);
         options->CycleSelectedCombo(1);
         options->CycleSelectedCombo(1);
+        options->CycleSelectedCombo(1);
         Check(store.settings().frameRate() == 60 &&
                   RowLabel(options->rows()[rateRow], strings) == "Frame Rate: 60",
-              "Down then Right x3: Frame Rate 60");
+              "Down then Right x4: Frame Rate 60");
 
         // Back -- the softkey -- returns to Options, on the link, without
         // running options.s's own back chain (which goes to MainMenu).
@@ -370,7 +372,7 @@ int main(int argc, char** argv) {
         // The page's own Back row does the same.
         options->ActivateSelected();
         guard = 0;
-        while (options->selectedItem() != 10 && guard++ < 20) options->MoveSelection(1);
+        while (options->selectedItem() != 9 && guard++ < 20) options->MoveSelection(1);
         options->ActivateSelected();
         Check(!options->portSettingsOpen() && options->selectedItem() == linkRow + 1,
               "so does the page's Back row");
@@ -399,7 +401,6 @@ int main(int argc, char** argv) {
                   RowLabel(options->rows()[resRow], strings) == "Aufl\xF6sung: Original" &&
                   RowLabel(options->rows()[aspectRow], strings) == "Format: 16:9" &&
                   RowLabel(options->rows()[rateRow], strings) == "Bildrate: 60" &&
-                  RowLabel(options->rows()[fogRow], strings) == "Nebel: Original" &&
                   RowLabel(options->rows()[mouseRow], strings) == "Mausblick: 100%",
               "and the page reads in German, values kept");
         options->ClosePortSettings();
@@ -448,13 +449,13 @@ int main(int argc, char** argv) {
                         widestText = t;
                     }
                 }
-                for (int i = 0; i < sk::kFogOptionCount + sk::kMouseLookOptionCount; ++i) {
+                for (int i = 0; i < sk::kMouseLookOptionCount; ++i) {
                     sk::PcSettings s;
-                    const bool fog = i < sk::kFogOptionCount;  // M123 / M125 rows
-                    if (fog) s.fogIndex = i; else s.mouseLookIndex = i - sk::kFogOptionCount;
+                    s.mouseLookIndex = i;
                     sk::PcSettingsStore probe;
                     probe.Set(s);
-                    const std::string t = probe.RowText(fog ? 3 : 4, lang);
+                    const std::string t =
+                        probe.RowText(sk::PcSettingsStore::kRowMouseLook, lang);
                     if (sk::BitmapFont::TextWidth(t) > widest) {
                         widest = sk::BitmapFont::TextWidth(t);
                         widestText = t;

@@ -513,8 +513,9 @@ public:
     // draw -- a stand-in for the real TileGrid_RaycastVisibility.
     int renderRadius = 20;
 
-    // M123: fog density in percent of the engine's (the Options screen's
-    // Fog row). 100 is the original arithmetic exactly. Below 100 the view
+    // M123: fog density in percent of the engine's (pc_settings.cfg's own
+    // `fog` value, which the port's adaptive fog steps from there). 100 is
+    // the original arithmetic exactly. Below 100 the view
     // also reaches further, so that the edge of the drawn world stays inside
     // the fog: see Render().
     int fogPercent = 100;
