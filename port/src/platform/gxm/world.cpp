@@ -1082,6 +1082,17 @@ void MaterializeRecordParts(GpuFrame& frame) {
     }
 }
 #ifdef SK_VITA_GXM_DIRECT_PACK
+// Bring one line the pack is about to touch into the cache ahead of time.
+// GCC and Clang map this to PLD/PLDW on the Vita; MSVC has no equivalent
+// and the Windows builds measure nothing here, so the call drops out.
+inline void PrefetchLine(const void* address, bool forWrite) {
+#if defined(__GNUC__)
+    __builtin_prefetch(address, forWrite ? 1 : 0, 3);
+#else
+    (void)address;
+    (void)forWrite;
+#endif
+}
 // Pack the frame straight into `dest` -- the frame's own pool buffer, already
 // allocated below the wait -- on the pool's workers: one pass over the
 // vertices instead of a heap pack plus a copy into video memory. The jobs and
@@ -1123,8 +1134,20 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
             ? (*frame.recordParts)[job.part].vertices.data() + job.first
             : frame.vertices.data() + job.first;
         Vertex* out = dest + job.dstFirst;
-        for (unsigned j = 0; j < job.count; ++j)
+        // Both streams land on cold lines -- the pool region was just reset
+        // and the part arenas were written earlier in the frame -- so each
+        // store waits out a write-allocate linefill and each load a miss the
+        // loop's dependency chain cannot hide. Touching the lines a few
+        // vertices ahead lets the refill run under Pack's arithmetic; only
+        // addresses move, so the packed bytes are exactly what they were.
+        constexpr unsigned kPrefetchAhead = 8;
+        for (unsigned j = 0; j < job.count; ++j) {
+            if (j + kPrefetchAhead < job.count) {
+                PrefetchLine(source + j + kPrefetchAhead, /*forWrite=*/false);
+                PrefetchLine(out + j + kPrefetchAhead, /*forWrite=*/true);
+            }
             job.pack.Pack(out[j], source[j], scaleX, scaleY);
+        }
     }, "pack");
     state->packPoolMs += std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - start).count();
