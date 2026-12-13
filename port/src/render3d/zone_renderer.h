@@ -507,6 +507,33 @@ constexpr int kFlashGreenMin = 7, kFlashGreenMax = 0xc;
 // drawn both ways. It never changes a pixel; that comparison is the proof.
 void SetRasterSpanNarrowingForTest(bool enabled);
 
+// A vertex in camera space, before the perspective divide -- the stage the
+// real engine's Poly3D_ClipAgainstPlane operates on. Keeping this separate
+// from ProjectedVertex lets the near plane actually *clip* a polygon
+// (producing new vertices along the plane) instead of dropping it whole,
+// which is what M6-M27 did and what left a hole in the floor/ceiling
+// around the camera's own tile: those quads always have corners behind the
+// eye, so they were culled entirely every frame.
+struct ViewVertex {
+    float right = 0, forward = 0, up = 0;
+    float u = 0, v = 0;   // texel units, NOT yet divided by w
+    float light = 0;
+};
+
+// One model instance's transformed vertex, kept between frames in
+// ZoneRenderer::m_ModelPositions so the record stops allocating a fresh
+// vector per entity every pass (that churn was most of `model body`'s
+// xform phase). `filledFrame` replaces the old `ready` flag: the scratch
+// outlives the frame now, so an entry is valid only for the frame serial
+// that filled it. RenderGpu bumps ZoneRenderer::m_ModelFillSerial each
+// pass and SubmitModel refills any entry whose serial does not match;
+// zero is the never-filled value, and the serial starts at zero and is
+// bumped before the first fill, so no live entry can carry it.
+struct ModelViewPosition {
+    ViewVertex view;
+    uint64_t filledFrame = 0;
+};
+
 class ZoneRenderer {
 public:
     // Tile radius (in tiles) around the camera to scan for faces to
@@ -832,6 +859,13 @@ private:
     // Count hints only. Sinks and their asset references still die per frame.
     mutable size_t m_ReserveFaceChunks = 0;
     mutable std::vector<std::array<size_t, 4>> m_RecordingCounts;
+    // The per-entity view-position scratch (ModelViewPosition) persists
+    // across frames; each entry names the serial that filled it. RenderGpu
+    // sizes it when it records with a preparation, and both the record and
+    // the probe pass reach it through the pointers SubmitModel already
+    // takes -- the probe reads what the record filled for the same serial.
+    mutable std::vector<std::vector<ModelViewPosition>> m_ModelPositions;
+    mutable uint64_t m_ModelFillSerial = 0;
     mutable std::vector<GpuFrame> m_GpuWorkerFrames;
     mutable const Zone* m_GpuWorkerZone = nullptr;
     mutable unsigned long long m_GpuWorkerZoneSerial = 0;

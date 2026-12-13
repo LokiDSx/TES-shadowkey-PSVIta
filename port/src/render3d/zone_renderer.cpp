@@ -442,19 +442,6 @@ std::vector<Face> CollectFaces(const Zone& zone,
     return faces;
 }
 
-// A vertex in camera space, before the perspective divide -- the stage the
-// real engine's Poly3D_ClipAgainstPlane operates on. Keeping this separate
-// from ProjectedVertex lets the near plane actually *clip* a polygon
-// (producing new vertices along the plane) instead of dropping it whole,
-// which is what M6-M27 did and what left a hole in the floor/ceiling
-// around the camera's own tile: those quads always have corners behind the
-// eye, so they were culled entirely every frame.
-struct ViewVertex {
-    float right = 0, forward = 0, up = 0;
-    float u = 0, v = 0;   // texel units, NOT yet divided by w
-    float light = 0;
-};
-
 // Near-plane clip, Sutherland-Hodgman against `forward >= kNearPlane` --
 // the same operation Poly3D_ClipAgainstPlane performs in the original
 // (which this port deliberately does not reproduce instruction-for-
@@ -1696,10 +1683,6 @@ private:
 // open. Zero for every caller before M15 (the skybox, and every entity
 // but a live door), so this is purely additive -- cosEntityYaw=1/
 // sinEntityYaw=0 reduces the new rotation to a no-op.
-struct ModelViewPosition {
-    ViewVertex view;
-    bool ready = false;
-};
 
 void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int skinIndex, float offsetTileX, float offsetTileY,
                   float offsetZ, float camX, float camY, float camZ, float cosYaw, float sinYaw,
@@ -1711,6 +1694,12 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                   bool screenSizeCull = false,
                   std::vector<ModelViewPosition>* recordPositions = nullptr,
                   const std::vector<ModelViewPosition>* reusePositions = nullptr,
+                  // The frame serial the two vectors above are keyed on
+                  // (ZoneRenderer::m_ModelFillSerial). The default is a
+                  // serial no frame ever carries, so a caller that omits it
+                  // refills every vertex rather than trusting one another
+                  // frame filled.
+                  uint64_t fillSerial = ~uint64_t{0},
                   ZoneRenderer::RecordPhases* ph = nullptr) {
     // Chunk-phase instrumentation: `modelBody` times the face loop after
     // the placement matrix. Null `ph` -- every non-chunk caller -- skips
@@ -1909,19 +1898,27 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         return out;
     };
 
-    if (recordPositions && model.vertsPerFrame > 0 &&
-        model.faces.size() > static_cast<size_t>(model.vertsPerFrame)) {
-        recordPositions->resize(static_cast<size_t>(model.vertsPerFrame));
+    if (recordPositions) {
+        if (model.vertsPerFrame > 0 &&
+            model.faces.size() > static_cast<size_t>(model.vertsPerFrame)) {
+            recordPositions->resize(static_cast<size_t>(model.vertsPerFrame));
+        } else {
+            // The slot outlives the frame now: a leftover from an earlier
+            // model must not be read here (the empty vector is what sends
+            // preparedView down its uncached path, as a fresh one did).
+            recordPositions->clear();
+        }
     }
     const auto preparedView = [&](int index) {
-        if (reusePositions && !reusePositions->empty() && (*reusePositions)[index].ready)
+        if (reusePositions && !reusePositions->empty() &&
+            (*reusePositions)[index].filledFrame == fillSerial)
             return (*reusePositions)[index].view;
         if (recordPositions && !recordPositions->empty()) {
             ModelViewPosition& entry = (*recordPositions)[index];
-            if (!entry.ready) {
+            if (entry.filledFrame != fillSerial) {
                 if (ph) ++ph->fills;
                 entry.view = toView(model.VertexAt(frameIndex, index));
-                entry.ready = true;
+                entry.filledFrame = fillSerial;
             }
             return entry.view;
         }
@@ -2181,7 +2178,6 @@ struct ZoneRenderer::FramePreparation::Data {
     std::vector<Face> faces;
     std::vector<std::array<ViewVertex, 4>> faceVertices;
     std::vector<const Model*> entityModels;
-    std::vector<std::vector<ModelViewPosition>> modelPositions;
 };
 
 ZoneRenderer::FramePreparation::FramePreparation() = default;
@@ -2256,6 +2252,11 @@ void ZoneRenderer::RenderGpu(GpuFrame& frame, int width, int height, const Zone&
                               FramePreparation* preparation, bool cacheModelProjection) const {
     m_GpuWorkerCapacityGrowths = 0;
     m_VisibilityCapacityGrowths = 0;
+    // The retained model-position scratch (m_ModelPositions) now describes
+    // an earlier frame: bump the serial so every entry refills on first
+    // touch. The probe pass does not bump it -- it reads what this call
+    // fills, under this very serial.
+    ++m_ModelFillSerial;
     if (preparation) preparation->data_.reset();
     frame.Clear();
     frame.width = width;
@@ -2269,7 +2270,12 @@ void ZoneRenderer::RenderGpu(GpuFrame& frame, int width, int height, const Zone&
     frame.zone = &zone;
     frame.background565 = kBackgroundFill;
     if (width <= 0 || height <= 0) return;
-    if (preparation) preparation->data_ = std::make_unique<FramePreparation::Data>();
+    if (preparation) {
+        preparation->data_ = std::make_unique<FramePreparation::Data>();
+        // One slot per entity, kept between frames; SubmitModel resizes the
+        // slot itself to the model's vertex count.
+        m_ModelPositions.resize(entities.size());
+    }
     RenderInternal(nullptr, &frame, width, height, zone, camera, entities, models, billboards,
                    false, nullptr, false, preparation ? preparation->data_.get() : nullptr,
                    nullptr, cacheModelProjection);
@@ -2535,7 +2541,6 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         }
         record->faces = CollectFaces(zone, record->visibleTiles, camera.x, camera.y, camera.z);
         record->faceVertices.resize(record->faces.size());
-        record->modelPositions.resize(entities.size());
     } else if (!reuseFaces) {
         localFaces = CollectFaces(zone, visibleTiles, camera.x, camera.y, camera.z);
     }
@@ -2971,6 +2976,13 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 const auto modelStart = modelSpans ? RenderClock::now()
                                                    : RenderClock::time_point{};
                 const uint32_t first = (modelSpans || range == AuditModel) ? sink.gpuVertexCount() : 0;
+                // The scratch is sized by RenderGpu when this frame records
+                // with a preparation; a probe pass that reaches here without
+                // one (or before one) has no slots and passes null, exactly
+                // as an empty preparation->modelPositions used to.
+                std::vector<ModelViewPosition>* const slot =
+                    m_ModelPositions.size() > entityIndex ? &m_ModelPositions[entityIndex]
+                                                          : nullptr;
                 SubmitModel(sink, zone, *model, skin, baseTileX,
                             baseTileY, baseZ, camX, camY, camZ, cosYaw, sinYaw, cosPitch, sinPitch, focalX, focalY,
                             pe.yaw, pe.scale, pe.frameIndex, /*asSkybox=*/false, pe.rotA, pe.rotB,
@@ -2978,8 +2990,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             static_cast<uint8_t>(pe.objectId & 0xFF),
                             pe.flashLevel, fogPercent, probeFrustum ? &*probeFrustum : nullptr,
                             screenSizeCull,
-                            record ? &record->modelPositions[entityIndex] : nullptr,
-                            reuse ? &reuse->modelPositions[entityIndex] : nullptr, ph);
+                            record ? slot : nullptr, reuse ? slot : nullptr,
+                            m_ModelFillSerial, ph);
                 if (range == AuditModel)
                     auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {
@@ -3008,7 +3020,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             camera.z + kSkyboxUpOffset, camX, camY, camZ, cosYaw, sinYaw,
                             cosPitch, sinPitch, focalX, focalY, /*entityYaw=*/0.0f, kSkyboxScale,
                             /*frameIndex=*/0, /*asSkybox=*/true, 0.0f, 0.0f, nullptr, 0, -1,
-                            fogPercent, nullptr, /*screenSizeCull=*/false, nullptr, nullptr, ph);
+                            fogPercent, nullptr, /*screenSizeCull=*/false, nullptr, nullptr,
+                            m_ModelFillSerial, ph);
             }
         }
 
