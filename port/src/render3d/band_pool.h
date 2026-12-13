@@ -3,6 +3,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -11,10 +12,31 @@
 
 #ifdef __vita__
 #include <psp2/kernel/cpu.h>       // SCE_KERNEL_CPU_MASK_SYSTEM
+#include <psp2/kernel/processmgr.h>  // sceKernelGetProcessTimeWide
 #include <psp2/kernel/threadmgr.h>  // sceKernelGetThreadId, affinity change
 #endif
 
 namespace sk {
+
+// The clock every timing in this file reads. The device's
+// std::chrono::steady_clock::now() takes newlib's RTC path and costs
+// about 4.6 us a call; this pool reads it twice per job (entry and exit)
+// and a frame runs a few hundred jobs, so the price sat inside the very
+// windows being measured. The kernel's process time is one syscall
+// returning microseconds: coarse enough for the millisecond reports,
+// cheap enough to sample. Off the device the standard clock stands in.
+#ifdef __vita__
+class PoolClock {
+public:
+    using rep = int64_t;
+    using period = std::micro;
+    using duration = std::chrono::duration<rep, period>;
+    using time_point = std::chrono::time_point<PoolClock, duration>;
+    static time_point now() { return time_point(duration(sceKernelGetProcessTimeWide())); }
+};
+#else
+using PoolClock = std::chrono::steady_clock;
+#endif
 
 // M119: a fixed set of worker threads that run one job over `count` indices
 // -- the renderer's horizontal bands at a higher Resolution. The calling
@@ -106,7 +128,7 @@ public:
     // literal (it is kept as a pointer and merged by content).
     void Run(int count, const std::function<void(int)>& job, const char* tag = nullptr) {
         if (count <= 0) return;
-        const auto runStart = std::chrono::steady_clock::now();
+        const auto runStart = PoolClock::now();
         const auto jobUsBefore = jobUs_.load(std::memory_order_relaxed);
         {
             // The job and counters are only ever written while no worker is
@@ -126,7 +148,7 @@ public:
         done_.wait(lock, [this] { return remaining_ == 0 && active_ == 0; });
         const auto wallUs = static_cast<unsigned long long>(
             std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - runStart).count());
+                PoolClock::now() - runStart).count());
         const auto jobUs = jobUs_.load(std::memory_order_relaxed) - jobUsBefore;
         wallUs_.fetch_add(wallUs);
         runs_.fetch_add(1);
@@ -183,11 +205,11 @@ private:
             const int running = ++concurrent_;
             int seen = peak_.load();
             while (running > seen && !peak_.compare_exchange_weak(seen, running)) {}
-            const auto jobStart = std::chrono::steady_clock::now();
+            const auto jobStart = PoolClock::now();
             (*job_)(i);
             jobUs_.fetch_add(static_cast<unsigned long long>(
                 std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - jobStart).count()));
+                    PoolClock::now() - jobStart).count()));
             --concurrent_;
             std::lock_guard<std::mutex> lock(mutex_);
             if (--remaining_ == 0) done_.notify_all();
