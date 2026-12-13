@@ -2013,57 +2013,76 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         }
         ViewVertex vv3[3];
         ProjectedVertex cachedTriangle[3];
+        const ModelProjection* entry[3] = {};
         bool allInFront = cache && !resolvedPositions;
-        for (int i = 0; i < 3; ++i) {
-            const int vertexIndex = vertexIndices[i];
-            if (resolvedPositions) {
-                vv3[i] = cache[vertexIndex].view;
-            } else if (cache) {
-                ModelProjection& entry = cache[vertexIndex];
-                if (!entry.ready) {
-                    entry.view = preparedView(vertexIndex);
-                    if (entry.view.forward >= kNearPlane) entry.screen = project(entry.view);
-                    entry.ready = true;
-                }
-                vv3[i] = entry.view;
-                allInFront &= entry.view.forward >= kNearPlane;
-            } else {
-                vv3[i] = preparedView(vertexIndex);
-            }
-            const ModelUv& uv = model.uvs[static_cast<size_t>(uvIndices[i])];
-            vv3[i].u = uv.u / 256.0f;
-            vv3[i].v = uv.v / 256.0f;
-        }
-
-        // On an unclipped face ClipNear preserves corner order. Projection
-        // is identical for a shared position; UVs still belong to the face.
         if (allInFront) {
+            // The cached fast path wants only each entry's forward and its
+            // screen projection, so the loop below holds the entries
+            // themselves and leaves vv3 for the clip branch: copying three
+            // ViewVertex and re-indexing the cache for the screen on every
+            // unclipped face was pure overhead on the common path.
             for (int i = 0; i < 3; ++i) {
-                cachedTriangle[i] = cache[vertexIndices[i]].screen;
-#ifdef SK_VITA_GXM_VS_TRANSFORM
-                if (sink.gpuViewSpace()) {
-                    // Raw texel units again; the vertex shader divides.
-                    cachedTriangle[i].u = vv3[i].u;
-                    cachedTriangle[i].v = vv3[i].v;
-                } else
-#endif
-                {
-                    cachedTriangle[i].u = vv3[i].u * cachedTriangle[i].invW;
-                    cachedTriangle[i].v = vv3[i].v * cachedTriangle[i].invW;
+                ModelProjection& e = cache[vertexIndices[i]];
+                if (!e.ready) {
+                    e.view = preparedView(vertexIndices[i]);
+                    if (e.view.forward >= kNearPlane) e.screen = project(e.view);
+                    e.ready = true;
                 }
+                entry[i] = &e;
+                allInFront &= e.view.forward >= kNearPlane;
             }
-            if (probeFace) probeT1 = PhClock::now();
-            countEmit(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2]);
-            if (probeFace) probeT2 = PhClock::now();
-            sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
-                               skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
-            if (probeFace) {
-                ph->probeHead += probeMs(probeT1, probeT0);
-                ph->probeCount += probeMs(probeT2, probeT1);
-                ph->probeEmit += probeMs(PhClock::now(), probeT2);
-                ++ph->probeSamples;
+            if (allInFront) {
+                // On an unclipped face ClipNear preserves corner order.
+                // Projection is identical for a shared position; UVs still
+                // belong to the face.
+                for (int i = 0; i < 3; ++i) {
+                    cachedTriangle[i] = entry[i]->screen;
+                    const ModelUv& uv = model.uvs[static_cast<size_t>(uvIndices[i])];
+#ifdef SK_VITA_GXM_VS_TRANSFORM
+                    if (sink.gpuViewSpace()) {
+                        // Raw texel units again; the vertex shader divides.
+                        cachedTriangle[i].u = uv.u / 256.0f;
+                        cachedTriangle[i].v = uv.v / 256.0f;
+                    } else
+#endif
+                    {
+                        cachedTriangle[i].u = (uv.u / 256.0f) * cachedTriangle[i].invW;
+                        cachedTriangle[i].v = (uv.v / 256.0f) * cachedTriangle[i].invW;
+                    }
+                }
+                if (probeFace) probeT1 = PhClock::now();
+                countEmit(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2]);
+                if (probeFace) probeT2 = PhClock::now();
+                sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
+                                   skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
+                if (probeFace) {
+                    ph->probeHead += probeMs(probeT1, probeT0);
+                    ph->probeCount += probeMs(probeT2, probeT1);
+                    ph->probeEmit += probeMs(PhClock::now(), probeT2);
+                    ++ph->probeSamples;
+                }
+                continue;
             }
-            continue;
+            // A vertex behind the near plane sends the face down the clip
+            // branch, which does walk all three ViewVertex -- materialize
+            // them from the entries now, with the face's UVs on top.
+            for (int i = 0; i < 3; ++i) {
+                vv3[i] = entry[i]->view;
+                const ModelUv& uv = model.uvs[static_cast<size_t>(uvIndices[i])];
+                vv3[i].u = uv.u / 256.0f;
+                vv3[i].v = uv.v / 256.0f;
+            }
+        } else {
+            for (int i = 0; i < 3; ++i) {
+                if (resolvedPositions) {
+                    vv3[i] = cache[vertexIndices[i]].view;
+                } else {
+                    vv3[i] = preparedView(vertexIndices[i]);
+                }
+                const ModelUv& uv = model.uvs[static_cast<size_t>(uvIndices[i])];
+                vv3[i].u = uv.u / 256.0f;
+                vv3[i].v = uv.v / 256.0f;
+            }
         }
 
         // Same real near-plane clip the tile-grid pipeline above uses --
