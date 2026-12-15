@@ -1137,10 +1137,10 @@ void PackInto(const GpuFrame& frame, Vertex* dest) {
         // Both streams land on cold lines -- the pool region was just reset
         // and the part arenas were written earlier in the frame -- so each
         // store waits out a write-allocate linefill and each load a miss the
-        // loop's dependency chain cannot hide. Touching the lines a few
-        // vertices ahead lets the refill run under Pack's arithmetic; only
+        // loop's dependency chain cannot hide. Touching the lines well
+        // ahead lets the refill run under Pack's arithmetic; only
         // addresses move, so the packed bytes are exactly what they were.
-        constexpr unsigned kPrefetchAhead = 8;
+        constexpr unsigned kPrefetchAhead = 32;
         for (unsigned j = 0; j < job.count; ++j) {
             if (j + kPrefetchAhead < job.count) {
                 PrefetchLine(source + j + kPrefetchAhead, /*forWrite=*/false);
