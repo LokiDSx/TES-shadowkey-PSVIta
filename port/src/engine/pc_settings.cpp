@@ -16,9 +16,7 @@ namespace {
 // they draw in the same LatinBold12 face as every row around them.
 struct Labels {
     const char* resolution;
-    const char* frameRate;
     const char* original;
-    const char* unlimited;
     const char* aspect;  // M120
     const char* off;     // M125
     const char* mouseLook;  // M125
@@ -26,12 +24,12 @@ struct Labels {
     const char* page;       // M133: the Options row and the page title
 };
 constexpr Labels kLabels[] = {
-    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings"},
-    {"Resoluci\xf3n", "Fotogramas", "Original", "Ilimitado", "Formato", "No", "Vista rat\xf3n", "Render", "Ajustes de PC"},
-    {"Aufl\xf6sung", "Bildrate", "Original", "Unbegrenzt", "Format", "Aus", "Mausblick", "Renderer", "PC-Einstellungen"},
-    {"R\xe9solution", "Images/s", "Originale", "Illimit\xe9", "Format", "Non", "Vue souris", "Rendu", "Options PC"},
-    {"Risoluzione", "Fotogrammi", "Originale", "Illimitati", "Formato", "No", "Visuale mouse", "Rendering", "Opzioni PC"},
-    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings"},
+    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings"},
+    {"Resoluci\xf3n", "Original", "Formato", "No", "Vista rat\xf3n", "Render", "Ajustes de PC"},
+    {"Aufl\xf6sung", "Original", "Format", "Aus", "Mausblick", "Renderer", "PC-Einstellungen"},
+    {"R\xe9solution", "Originale", "Format", "Non", "Vue souris", "Rendu", "Options PC"},
+    {"Risoluzione", "Originale", "Formato", "No", "Visuale mouse", "Rendering", "Opzioni PC"},
+    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings"},
 };
 
 const Labels& LabelsFor(int language) {
@@ -98,13 +96,6 @@ std::string ResolutionValueText(int scale, int language) {
     if (scale == kResolutionAuto) return "Auto";
     return std::to_string(Backbuffer::kWidth * scale) + "x" +
            std::to_string(Backbuffer::kHeight * scale);
-}
-
-std::string FrameRateValueText(int fps, int language) {
-    if (fps == kFrameRateOriginal) return LabelsFor(language).original;
-    if (fps == kFrameRateVSync) return "V-Sync";
-    if (fps == kFrameRateUnlimited) return LabelsFor(language).unlimited;
-    return std::to_string(fps);
 }
 
 std::string MouseLookValueText(int percent, int language) {
@@ -227,10 +218,6 @@ std::string PcSettingsStore::RowText(int row, int language) const {
         return std::string(labels.resolution) + ": " +
                ResolutionValueText(settings_.resolutionScale(), language);
     }
-    if (row == kRowFrameRate) {
-        return std::string(labels.frameRate) + ": " +
-               FrameRateValueText(settings_.frameRate(), language);
-    }
     if (row == kRowAspect) {
         return std::string(labels.aspect) + ": " + AspectValueText(settings_.aspect(), language);
     }
@@ -250,8 +237,6 @@ std::string PcSettingsStore::RowText(int row, int language) const {
 void PcSettingsStore::Cycle(int row, int delta) {
     if (row == kRowResolution) {
         settings_.resolutionIndex = Wrap(settings_.resolutionIndex + delta, kResolutionOptionCount);
-    } else if (row == kRowFrameRate) {
-        settings_.frameRateIndex = Wrap(settings_.frameRateIndex + delta, kFrameRateOptionCount);
     } else if (row == kRowAspect) {
         settings_.aspectIndex = Wrap(settings_.aspectIndex + delta, kAspectOptionCount);
     } else if (row == kRowMouseLook) {

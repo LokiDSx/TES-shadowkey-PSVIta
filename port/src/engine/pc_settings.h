@@ -200,14 +200,16 @@ public:
     enum Row {
         kRowResolution = 0,
         kRowAspect = 1,
-        kRowFrameRate = 2,
         // Fog (M123) is no longer a row: the density stays in the file as
         // the player's own floor, and the port's adaptive fog steps it
         // from there (main.cpp's UpdateAdaptiveFog). Nothing on screen
         // changes it.
-        kRowMouseLook = 3,  // M125
-        kRowRenderer = 4,   // M129
-        kRowCount = 5
+        // Frame Rate is not a row either: the Vita build locks its frames
+        // in code (main.cpp's LockedFrameRate), and the file's value only
+        // feeds the pacing that lock overrides. Nothing on screen edits it.
+        kRowMouseLook = 2,  // M125
+        kRowRenderer = 3,   // M129
+        kRowCount = 4
     };
     int RowCount() const override { return kRowCount; }
 
@@ -227,7 +229,6 @@ private:
 
 // The value half of a row, in `language` -- exposed for the smoke test.
 std::string ResolutionValueText(int scale, int language);
-std::string FrameRateValueText(int fps, int language);
 std::string AspectValueText(int aspect, int language);
 std::string MouseLookValueText(int percent, int language);
 std::string RendererValueText(int renderer, int language);  // M129
