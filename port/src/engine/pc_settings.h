@@ -123,6 +123,11 @@ struct PcSettings {
     int mouseLookIndex = 0;   // into kMouseLookSensitivities; 0 = 100% (M125)
     int rendererIndex = 0;    // into kRenderers; 0 = Original, software (M129)
 
+    // The port's cheat switches, the Port Settings page's last two rows:
+    // off on a clean install, stored in the file like any other row.
+    bool godMode = false;    // no incoming damage reaches the player
+    bool invisible = false;  // creatures never notice or chase the player
+
     int resolutionScale() const { return kResolutionScales[resolutionIndex]; }
     int frameRate() const { return kFrameRates[frameRateIndex]; }
     int aspect() const { return kAspectRatios[aspectIndex]; }
@@ -179,6 +184,10 @@ public:
     // M133: the Options row that opens these, and the title of the page
     // they sit on. Latin-1 like RowText.
     virtual std::string PageTitle(int /*language*/) const { return "Port Settings"; }
+    // The cheat switches (the Port Settings page's last two rows). A
+    // control that carries none -- a test's stand-in -- reports off.
+    virtual bool godMode() const { return false; }
+    virtual bool invisible() const { return false; }
 };
 
 // The real one: owns the settings, and writes kFileName after every change.
@@ -209,9 +218,14 @@ public:
         // feeds the pacing that lock overrides. Nothing on screen edits it.
         kRowMouseLook = 2,  // M125
         kRowRenderer = 3,   // M129
-        kRowCount = 4
+        // The port's cheat switches: ON/OFF rows, no option list.
+        kRowGodMode = 4,
+        kRowInvisible = 5,
+        kRowCount = 6
     };
     int RowCount() const override { return kRowCount; }
+    bool godMode() const override { return settings_.godMode; }
+    bool invisible() const override { return settings_.invisible; }
 
     // M129: main.cpp reports here when Direct3D 11 could not be started, so
     // the row shows what is actually drawing. The stored choice is kept.

@@ -88,7 +88,7 @@ public:
     bool muteOnCall() const { return m_MuteOnCall; }
     void SetMuteOnCall(bool mute) { m_MuteOnCall = mute; }
 
-    // M119: the PC-only Resolution and Frame Rate rows the Options screen
+    // M119: the PC-only display rows and the cheat rows the Options screen
     // gains (engine/pc_settings.h, MenuExecutable::EnsurePcSettingRows).
     // Null -- every smoke test that predates M119 -- means the Options
     // screen is exactly the script's own.

@@ -10908,6 +10908,18 @@ int main(int argc, char** argv) {
 
                     // ---- the pursue/attack arm: package 3 with a target ----
                     if (pkg == sk_bindings::MonsterExecutable::kAiPursue && m.hasTarget) {
+                        // Invisibility (Port Settings): let go the way the
+                        // give-up arm below does. The look arm's gate keeps
+                        // the player from being noticed again, so this is
+                        // a one-time drop, not a per-tick fight.
+                        if (stack.pcSettings() && stack.pcSettings()->invisible()) {
+                            m.hasTarget = false;
+                            m.script->SetAiPackage(
+                                sk_bindings::MonsterExecutable::kAiIdle);
+                            m.aiState = MonsterInstance::AiState::Idle;
+                            setAnimClip(m, m.script->idleAnimation(), false);
+                            continue;
+                        }
                         m.aiState = MonsterInstance::AiState::Chasing;
                         // `if (+0x294 == 0) vtable[0x208](self, target)` --
                         // a paralysed creature does not even turn.
@@ -11175,8 +11187,12 @@ int main(int argc, char** argv) {
                     // so a creature inside SetChaseRadius (8.4 tiles for
                     // the corpus's dominant 18000) comes for you through a
                     // wall. WORLD_MODEL.md used to say the opposite; see
-                    // monster_ai.h.
-                    const bool inChaseRadius = dist <= m.script->chaseRadius();
+                    // monster_ai.h. Invisibility (Port Settings) makes the
+                    // radius read as never entered, so the continue below
+                    // skips both the acquire and the OnDetect arm.
+                    const bool inChaseRadius =
+                        dist <= m.script->chaseRadius() &&
+                        !(stack.pcSettings() && stack.pcSettings()->invisible());
                     bool noticed = true;
                     if (inChaseRadius) {
                         noticed = sk_bindings::DetectionNoticed(

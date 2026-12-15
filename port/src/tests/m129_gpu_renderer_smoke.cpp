@@ -345,8 +345,8 @@ int main(int argc, char** argv) {
         std::remove(path.c_str());
         {
             sk::PcSettingsStore store(path);
-            Check(store.RowCount() == sk::PcSettingsStore::kRowRenderer + 1,
-                  "the Renderer row is the last PC row, after Mouse Look");
+            Check(store.RowCount() == sk::PcSettingsStore::kRowCount,
+                  "the row count covers every PC row, cheats included");
             Check(store.RowText(sk::PcSettingsStore::kRowRenderer, 0) == "Renderer: Original",
                   "it reads \"Renderer: Original\" by default");
             store.Cycle(sk::PcSettingsStore::kRowRenderer, +1);

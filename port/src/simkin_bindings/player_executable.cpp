@@ -9,6 +9,7 @@
 #include "assets/sound_archive.h"
 #include "assets/string_table.h"
 #include "audio/audio_engine.h"
+#include "engine/pc_settings.h"
 #include "simkin_bindings/character_progression.h"
 #include "simkin_bindings/combat.h"
 #include "simkin_bindings/effects.h"
@@ -794,6 +795,14 @@ bool PlayerExecutable::actorHasSpellCostDiscount() const {
     return false;
 }
 
+// The port's God Mode (the Port Settings page's God Mode row), read
+// through the stack the player hangs off. Off when either is missing --
+// a test's player, or one not attached yet.
+static bool GodModeOn(const PlayerExecutable& player) {
+    MenuStack* stack = player.stack();
+    return stack != nullptr && stack->pcSettings() != nullptr && stack->pcSettings()->godMode();
+}
+
 void PlayerExecutable::ApplyDamage(int amount, SpellActor* attacker, bool ranged) {
     // M58: FUN_10049e78's first line -- the stats block's own DoDamage
     // refuses outright while the second periodic channel's kind is 4. That
@@ -801,6 +810,11 @@ void PlayerExecutable::ApplyDamage(int amount, SpellActor* attacker, bool ranged
     // duration"; this is the gate it was for. It sits before every other
     // check because in the engine it is the whole function's `if`.
     if (m_Stats.periodicKind() == ActorStats::kPeriodicSanctuaryTimer) return;
+    // The port's God Mode: every route to damage -- a creature's swing, an
+    // arrow, a trap, the floor, a DoT, the scripts' own DoDamage -- ends
+    // here, so the whole arm stops before the hurt frame (M86) and the
+    // stats damage below it.
+    if (GodModeOn(*this)) return;
     // M86: `FUN_10044814`'s other statement, and the whole of what the
     // player sees when something lands on them -- `engine->+0x28->+0x17c
     // = 0x40`, the hurt timer the HUD reads to draw the red slash and to
@@ -838,6 +852,10 @@ void PlayerExecutable::SetHealth(int value) {
     // FUN_1004bb88, in its own order (the real code assigns first and then
     // clamps against the ceiling, then the floor -- reproduced literally so
     // a negative maxHealth would behave the same, not that one can occur).
+    // God Mode closes this door too: the scripts that cost health write it
+    // directly (FireMenu, the delfhide traps), while the ones that grant
+    // it write more and still get through.
+    if (GodModeOn(*this) && value < m_Health) return;
     m_Health = value;
     if (m_MaxHealth < value) m_Health = m_MaxHealth;
     if (m_Health < 0) m_Health = 0;

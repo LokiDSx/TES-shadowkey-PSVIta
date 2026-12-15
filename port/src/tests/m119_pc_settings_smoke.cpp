@@ -170,6 +170,25 @@ int main(int argc, char** argv) {
             std::remove(path.c_str());
         }
 
+        // The cheat rows: Off on a first run, they flip in place, and the
+        // file keeps them like any other row.
+        {
+            sk::PcSettingsStore c(path);
+            Check(c.RowText(sk::PcSettingsStore::kRowGodMode, 0) == "God Mode: Off" &&
+                      c.RowText(sk::PcSettingsStore::kRowInvisible, 0) == "Invisibility: Off",
+                  "both cheats read Off on a first run");
+            c.Cycle(sk::PcSettingsStore::kRowGodMode, 1);
+            Check(c.settings().godMode && c.godMode() && !c.invisible() &&
+                      c.RowText(sk::PcSettingsStore::kRowGodMode, 0) == "God Mode: On",
+                  "one step turns God Mode on, and the control reports it");
+            sk::PcSettingsStore cr(path);
+            Check(cr.Load() && cr.godMode() && !cr.invisible(),
+                  "and the file reads it back");
+            c.Cycle(sk::PcSettingsStore::kRowGodMode, -1);
+            Check(!c.settings().godMode, "a step back turns it off");
+            std::remove(path.c_str());
+        }
+
         // M126: with mouse look on, the turn keys sidestep -- through the
         // binding table, and only then.
         {
@@ -317,20 +336,23 @@ int main(int argc, char** argv) {
         options->ActivateSelected();
         options->EnsureValidSelection();
         const auto& page = options->rows();
-        Check(options->portSettingsOpen() && page.size() == 8 && page[0].portRole == 3 &&
-                  RowLabel(page[0], strings) == "Port Settings" && page[7].portRole == 2 &&
-                  RowLabel(page[7], strings) == "Back" && options->selectedItem() == 3,
-              "Enter opens the page: title, spacer, four settings, spacer, Back; cursor on the first");
-        const int resRow = 2, aspectRow = 3, mouseRow = 4, rendererRow = 5;
+        Check(options->portSettingsOpen() && page.size() == 10 && page[0].portRole == 3 &&
+                  RowLabel(page[0], strings) == "Port Settings" && page[9].portRole == 2 &&
+                  RowLabel(page[9], strings) == "Back" && options->selectedItem() == 3,
+              "Enter opens the page: title, spacer, six settings, spacer, Back; cursor on the first");
+        const int resRow = 2, aspectRow = 3, mouseRow = 4, rendererRow = 5, godRow = 6,
+                   invisRow = 7;
         Check(RowLabel(page[resRow], strings) == "Resolution: Original" &&
                   RowLabel(page[aspectRow], strings) == "Aspect Ratio: Auto" &&
                   RowLabel(page[mouseRow], strings) == "Mouse Look: 100%" &&
-                  RowLabel(page[rendererRow], strings) == "Renderer: Original",
-              "the four rows read their defaults");
+                  RowLabel(page[rendererRow], strings) == "Renderer: Original" &&
+                  RowLabel(page[godRow], strings) == "God Mode: Off" &&
+                  RowLabel(page[invisRow], strings) == "Invisibility: Off",
+              "the six rows read their defaults");
         // options.s's rows start at SetStartCoord's 0x32 and step 0xc; the
         // last must end above its footer text at y=195.
-        Check(0x32 + 7 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
-                                             std::to_string(0x32 + 7 * 0xc) + ")");
+        Check(0x32 + 9 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
+                                             std::to_string(0x32 + 9 * 0xc) + ")");
 
         options->ActivateSelected();
         Check(store.settings().resolutionScale() == sk::kResolutionAuto &&
@@ -348,6 +370,19 @@ int main(int argc, char** argv) {
         Check(store.settings().mouseLookPercent() == 150 &&
                   RowLabel(options->rows()[mouseRow], strings) == "Mouse Look: 150%",
               "Down then Right: Mouse Look 150%");
+        options->MoveSelection(1);  // Renderer
+        options->MoveSelection(1);  // God Mode
+        options->CycleSelectedCombo(1);
+        Check(store.settings().godMode &&
+                  RowLabel(options->rows()[godRow], strings) == "God Mode: On",
+              "Down x2, Right: God Mode On");
+        options->MoveSelection(1);
+        options->CycleSelectedCombo(1);
+        Check(store.settings().invisible &&
+                  RowLabel(options->rows()[invisRow], strings) == "Invisibility: On",
+              "Down, Right: Invisibility On");
+        options->CycleSelectedCombo(1);
+        Check(!store.settings().invisible, "Right again turns it back off");
 
         // Back -- the softkey -- returns to Options, on the link, without
         // running options.s's own back chain (which goes to MainMenu).
@@ -358,7 +393,7 @@ int main(int argc, char** argv) {
         // The page's own Back row does the same.
         options->ActivateSelected();
         guard = 0;
-        while (options->selectedItem() != 8 && guard++ < 20) options->MoveSelection(1);
+        while (options->selectedItem() != 10 && guard++ < 20) options->MoveSelection(1);
         options->ActivateSelected();
         Check(!options->portSettingsOpen() && options->selectedItem() == linkRow + 1,
               "so does the page's Back row");
@@ -386,7 +421,8 @@ int main(int argc, char** argv) {
         Check(options->portSettingsOpen() &&
                   RowLabel(options->rows()[resRow], strings) == "Aufl\xF6sung: Original" &&
                   RowLabel(options->rows()[aspectRow], strings) == "Format: 16:9" &&
-                  RowLabel(options->rows()[mouseRow], strings) == "Mausblick: 150%",
+                  RowLabel(options->rows()[mouseRow], strings) == "Mausblick: 150%" &&
+                  RowLabel(options->rows()[godRow], strings) == "God Mode: Ein",
               "and the page reads in German, values kept");
         options->ClosePortSettings();
         call(options, "SetEnglish");
