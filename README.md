@@ -1,4 +1,4 @@
-# shadowkey-decomp
+# TES Travels: Shadowkey
 
 A decompilation project for **The Elder Scrolls Travels: Shadowkey**
 (Vir2L Studios, 2004), targeting the retail Nokia N-Gage release — and a
@@ -8,6 +8,16 @@ playable PC port built from what it found.
 > in Azra to the end of the Crypt of Hearts, on its original data and its
 > original rules, with the PC extras below. More is possible and may come
 > later, but this is a finished release.
+
+## Authors
+
+- **Loki D.S.** ([LokiDSx](https://github.com/LokiDSx)) — the PS Vita port,
+  performance work and releases in
+  [LokiDSx/TES-shadowkey-PSVIta](https://github.com/LokiDSx/TES-shadowkey-PSVIta).
+- **ing156** ([ing156](https://github.com/ing156)) — co-author of the port.
+- **samioan** ([samioan](https://github.com/samioan)) — the original PC port,
+  [samioan/shadowkey-remastered](https://github.com/samioan/shadowkey-remastered),
+  which this project is built on.
 
 ## Playing it
 
