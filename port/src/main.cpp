@@ -4118,6 +4118,22 @@ bool StartFullscreen() {
     return !(fromEnvironment && fromEnvironment[0] == '0');
 }
 
+// The Vita build's frame lock. The cap lives in code, not in the Frame Rate
+// row: the simulation runs on the original 40ms tick, and a cap this device
+// holds reads steadier than one it falls short of. 22 is that cap -- just
+// under Original's 25, so pacing (frameDue below) still interpolates between
+// ticks the same way. Every setting above the lock, and V-Sync and
+// Unlimited, which pace nothing, run at 22; the Options row keeps showing
+// what was chosen. Other builds keep their free choice.
+constexpr int kFrameRateLock = 22;
+
+int LockedFrameRate(int fps) {
+#ifdef SK_VITA
+    if (fps > kFrameRateLock || fps <= 0) return kFrameRateLock;
+#endif
+    return fps;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6320,7 +6336,7 @@ int main(int argc, char** argv) {
         sk::MeasureFrameStage(sk::FrameStage::Geometry, geometryReady - gxmStart);
         sk::MeasureFrameStage(sk::FrameStage::Layer, underlayReady - worldSubmitted);
         sk::MeasureFrameStage(sk::FrameStage::Hud, hudReady - underlayReady);
-        sk::SetMeasuredFrameMode(pc.frameRate(), coveredHud, probesUpdated);
+        sk::SetMeasuredFrameMode(LockedFrameRate(pc.frameRate()), coveredHud, probesUpdated);
 #endif
 #ifdef SK_VITA_GXM_DEFER_PRESENT
         // Half a present: the overlay is written now, the display and the
@@ -12859,11 +12875,14 @@ int main(int argc, char** argv) {
                 // the same tick always drew; above it, the loop draws it --
                 // and the frames between it and the next tick -- itself.
                 // Everything above this line is the tick's; everything in
-                // drawGameplayFrame is only drawing.
+                // drawGameplayFrame is only drawing. The frame lock runs
+                // through this test too: a setting the lock overrode must
+                // not draw here at the rate it was overridden from.
                 gameplayFrames.Push(gameCamera, frameEntities, frameBillboards);
                 tickWasGameplay = true;
                 gpuUnderStale = true;  // M129: a new tick, a new software frame under the HUD
-                if (!pcSettings.settings().originalFrameRate()) return;
+                if (LockedFrameRate(pcSettings.settings().frameRate()) != sk::kFrameRateOriginal)
+                    return;
                 drawGameplayFrame(gameCamera, frameEntities, frameBillboards);
                 return;
             }
@@ -13314,7 +13333,7 @@ int main(int argc, char** argv) {
 #ifndef SK_VITA_GXM
         syncGpuRenderer();      // M129: only acts when the Renderer row changed
 #endif
-        const int fps = pcSettings.settings().frameRate();
+        const int fps = LockedFrameRate(pcSettings.settings().frameRate());
         const bool originalRate = fps == sk::kFrameRateOriginal;
         sk::Window::SetFineTimer(!originalRate);
 
