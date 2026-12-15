@@ -55,25 +55,56 @@ namespace {
 using Texture = std::unique_ptr<vita2d_texture, decltype(&vita2d_free_texture)>;
 Texture Empty() { return Texture(nullptr, vita2d_free_texture); }
 constexpr auto rgba = SCE_GXM_TEXTURE_FORMAT_U8U8U8U8_ABGR;
+// The uniforms world_f.cg and its passes declare: the batch constants that
+// used to ride in every vertex. kind picks the shader's branch, modelSize
+// tiles the models and sky, blend is the sprite's alpha, flash the
+// hit-flash row, clearColor the fullscreen clear. Each program reads the
+// subset it needs, so a handle it does not declare stays null.
+struct WorldUniforms {
+    const SceGxmProgramParameter* kind = nullptr;
+    const SceGxmProgramParameter* modelSize = nullptr;
+    const SceGxmProgramParameter* blend = nullptr;
+    const SceGxmProgramParameter* flash = nullptr;
+    const SceGxmProgramParameter* clearColor = nullptr;
+};
+
+WorldUniforms FindWorldUniforms(const SceGxmProgram* program) {
+    WorldUniforms found;
+    found.kind = sceGxmProgramFindParameterByName(program, "kind");
+    found.modelSize = sceGxmProgramFindParameterByName(program, "modelSize");
+    found.blend = sceGxmProgramFindParameterByName(program, "blend");
+    found.flash = sceGxmProgramFindParameterByName(program, "flash");
+    found.clearColor = sceGxmProgramFindParameterByName(program, "clearColor");
+    return found;
+}
+
 struct Program {
     std::vector<char> bytes;
     SceGxmShaderPatcherId id = nullptr;
+    WorldUniforms uniforms;
     const SceGxmProgram* data() const {
         return reinterpret_cast<const SceGxmProgram*>(bytes.data());
     }
     bool load(const char* file) {
         std::ifstream in(file, std::ios::binary);
         bytes.assign(std::istreambuf_iterator<char>(in), {});
-        return !bytes.empty() && sceGxmProgramCheck(data()) == 0 &&
-               sceGxmShaderPatcherRegisterProgram(vita2d_get_shader_patcher(), data(), &id) == 0;
+        if (bytes.empty() || sceGxmProgramCheck(data()) != 0 ||
+            sceGxmShaderPatcherRegisterProgram(vita2d_get_shader_patcher(), data(), &id) != 0)
+            return false;
+        uniforms = FindWorldUniforms(data());
+        return true;
     }
 };
-// 52 bytes: position is Pack's CPU-projected x/y alone. world_v.cg forces
+// 36 bytes: position is Pack's CPU-projected x/y alone. world_v.cg forces
 // w to one and forms the depth (invW * 0.018) from uvw.z, so the stream
-// carries neither constant.
+// carries neither constant, and the batch constants -- kind, model size,
+// blend, flash -- left for the fragment uniforms above. What remains is
+// per-vertex only: uvw, the packed surface slot (tile.x) with its detail
+// step (tile.y), and the light and fog rungs.
 struct Vertex {
-    float position[2], uvw[3], material[4], shading[4];
+    float position[2], uvw[3], tile[2], shading[2];
 };
+static_assert(sizeof(Vertex) == 9 * sizeof(float), "the pack writes whole floats");
 constexpr unsigned kDrawVertexLimit = 65535;  // Whole triangles in the U16 draw.
 #ifdef SK_VITA_GXM_INDEXED_WORLD
 constexpr unsigned kPoolBytes = 12 * 1024 * 1024;
@@ -155,8 +186,17 @@ enum : int {
 };
 #endif
 
-Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, float scaleX, float scaleY) {
-    const unsigned slot = v.params & 255;
+// The surface's atlas slot and hue group as one number the fragment
+// shader decodes: the integer code sits mid-bucket (code * 16 + 8) so the
+// interpolated value cannot land on the decode's boundary and floor to the
+// neighbouring tile. The decode then walks an exact integer, so the row,
+// the column and the rung it derives are bit-exact.
+inline float PackTile(const GpuVertex& v) {
+    const uint32_t code = (v.params & 255u) + ((v.params >> 8) & 3u) * 256u;
+    return float(code * 16u + 8u);
+}
+
+Vertex PackVertex(const GpuVertex& v, float scaleX, float scaleY) {
 #ifdef SK_VITA_GXM_VS_TRANSFORM
     (void)scaleX;
     (void)scaleY;
@@ -175,16 +215,8 @@ Vertex PackVertex(const GpuVertex& v, const GpuBatch& b, float scaleX, float sca
         {v.x*scaleX-1, 1-v.y*scaleY},
 #endif
         {v.uOverW, v.vOverW, v.invW},
-        {0, float(slot%16*128), float(slot/16*128), float(128-(v.params>>16))},
-        {v.light, PackFog(v.fog, SmoothHazeEnabled()), float((v.params>>8)&3), float(b.flashLevel)}};
-    if (b.model) {
-        out.material[0] = ModelMaterialKind(b);
-        out.material[1] = float(b.model->width);
-        out.material[2] = float(b.model->height);
-    } else if (b.sprite) {
-        out.material[0] = 3;
-        out.material[3] = b.blendMode == 1 ? b.blendLevel*0.25f : 1;
-    }
+        {PackTile(v), float(128-(v.params>>16))},
+        {v.light, PackFog(v.fog, SmoothHazeEnabled())}};
     return out;
 }
 
@@ -192,19 +224,16 @@ struct VertexPackBatch {
     explicit VertexPackBatch(const GpuBatch& batch)
         : flash(float(batch.flashLevel)), smoothHaze(SmoothHazeEnabled()) {
         if (batch.model) {
-            model = true;
             kind = ModelMaterialKind(batch);
             modelWidth = float(batch.model->width);
             modelHeight = float(batch.model->height);
         } else if (batch.sprite) {
-            sprite = true;
             kind = 3;
             blend = batch.blendMode == 1 ? batch.blendLevel * 0.25f : 1;
         }
     }
 
     void Pack(Vertex& out, const GpuVertex& v, float scaleX, float scaleY) const {
-        const unsigned slot = v.params & 255;
 #ifdef SK_VITA_GXM_VS_TRANSFORM
         (void)scaleX;
         (void)scaleY;
@@ -217,16 +246,43 @@ struct VertexPackBatch {
             {v.x*scaleX-1, 1-v.y*scaleY},
 #endif
             {v.uOverW, v.vOverW, v.invW},
-            {kind, model ? modelWidth : float(slot%16*128),
-                   model ? modelHeight : float(slot/16*128),
-                   sprite ? blend : float(128-(v.params>>16))},
-            {v.light, PackFog(v.fog, smoothHaze), float((v.params>>8)&3), flash}};
+            {PackTile(v), float(128-(v.params>>16))},
+            {v.light, PackFog(v.fog, smoothHaze)}};
     }
 
+    // The draw loop hands these five to the fragment program as uniforms
+    // (SetWorldUniforms); the pack writes none of them into the stream.
     float kind = 0, modelWidth = 0, modelHeight = 0, blend = 0, flash;
-    bool model = false, sprite = false;
     bool smoothHaze;
 };
+
+// Hand the bound fragment program its uniforms: one reserve per call, the
+// way libvita2d reserves before its own draws, so the region this draw
+// reads is never a region the CPU writes again before the GPU has moved
+// past it. `modelSize` and `clearColor` are null when the caller has none
+// to give; a program that declares none of the five is left alone -- an
+// empty reserve would be pure scene-uniform churn.
+bool SetWorldUniforms(SceGxmContext* ctx, const WorldUniforms& uniforms,
+                      float kind, const float* modelSize, float blend,
+                      float flash, const float* clearColor) {
+    if (!uniforms.kind && !uniforms.modelSize && !uniforms.blend &&
+        !uniforms.flash && !uniforms.clearColor)
+        return true;
+    void* buffer = nullptr;
+    if (sceGxmReserveFragmentDefaultUniformBuffer(ctx, &buffer) < 0 || !buffer)
+        return false;
+    if (uniforms.kind)
+        sceGxmSetUniformDataF(buffer, uniforms.kind, 0, 1, &kind);
+    if (uniforms.modelSize && modelSize)
+        sceGxmSetUniformDataF(buffer, uniforms.modelSize, 0, 2, modelSize);
+    if (uniforms.blend)
+        sceGxmSetUniformDataF(buffer, uniforms.blend, 0, 1, &blend);
+    if (uniforms.flash)
+        sceGxmSetUniformDataF(buffer, uniforms.flash, 0, 1, &flash);
+    if (uniforms.clearColor && clearColor)
+        sceGxmSetUniformDataF(buffer, uniforms.clearColor, 0, 4, clearColor);
+    return true;
+}
 #ifdef SK_VITA_GXM_STAGED_PACK
 struct GeometryStaging {
     struct Job {
@@ -384,6 +440,25 @@ struct State {
         return specialized[static_cast<size_t>(pass)].fp;
     }
 #endif
+    // The uniforms the program currently bound as `fp` declares: the batch
+    // constants (kind, model size, blend, flash) left the vertex stream and
+    // reach the fragment stage through these instead. Null when `fp` is not
+    // one of this file's programs -- no default uniform to rewrite then.
+    const WorldUniforms* UniformsFor(const SceGxmFragmentProgram* fp) const {
+        if (fp == this->fp) return &frag.uniforms;
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        if (opaqueFp && fp == opaqueFp) return &opaqueFrag.uniforms;
+#endif
+#ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
+        for (const auto& shader : specialized)
+            if (shader.fp && fp == shader.fp) return &shader.program.uniforms;
+#if defined(SK_VITA_GXM_PACK_FOLIAGE_AB) || defined(SK_VITA_GXM_COMBINED_RENDER)
+        for (const auto& shader : cutoutUv)
+            if (shader.fp && fp == shader.fp) return &shader.program.uniforms;
+#endif
+#endif
+        return nullptr;
+    }
 #if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
     bool skipVegetation = false;
 #endif
@@ -733,9 +808,9 @@ bool Init() {
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
     SceGxmVertexAttribute attrs[4]{};
-    const char* names[] = {"position","sampleData","material","shade"};
-    const unsigned offsets[] = {0,2,5,9};
-    const uint8_t components[] = {2,3,4,4};
+    const char* names[] = {"position","sampleData","tile","shading"};
+    const unsigned offsets[] = {0,2,5,7};
+    const uint8_t components[] = {2,3,2,2};
     for (int i=0; ok && i<4; ++i) {
         auto* param = sceGxmProgramFindParameterByName(s.vert.data(),names[i]);
         if (!param) { ok=false; break; }
@@ -1381,7 +1456,7 @@ bool Draw(GpuFrame& frame) {
                             if constexpr (decltype(fast)::value)
                                 pack.Pack(*nextVertex, v, scaleX, scaleY);
                             else
-                                *nextVertex = PackVertex(v, b, scaleX, scaleY);
+                                *nextVertex = PackVertex(v, scaleX, scaleY);
                             ++nextVertex;
                         }
                         *nextIndex++ = entry.index;
@@ -1400,7 +1475,7 @@ bool Draw(GpuFrame& frame) {
                     if constexpr (decltype(fast)::value)
                         pack.Pack(vertices[i], frame.vertices[i], scaleX, scaleY);
                     else
-                        vertices[i] = PackVertex(frame.vertices[i], b, scaleX, scaleY);
+                        vertices[i] = PackVertex(frame.vertices[i], scaleX, scaleY);
                 }
             }
 #ifdef SK_VITA_GXM_INDEXED_WORLD
@@ -1460,27 +1535,23 @@ bool Draw(GpuFrame& frame) {
         // world_v.cg projects view space, so solve each NDC corner back:
         // with invW = 1, right = ndcX * width / (2*focalX) and up = ndcY
         // * height / (2*focalY) land on this exact corner again. That
-        // invW rides uvw.z; the shader's clear mark (mat.x < 0) keeps the
-        // depth the clear always wrote -- zero -- where world vertices
-        // get invW * 0.018.
+        // invW rides uvw.z; the clear's depth mark is now the negative
+        // tile.x the vertex shader tests -- the fragment side recognizes
+        // the draw by its kind uniform instead, and the background color
+        // is the clearColor uniform both read.
         clear[i] = {{corners[i][0] * frame.width / (2.0f * frame.focalX),
                      corners[i][1] * frame.height / (2.0f * frame.focalY)},
-                    {0, 0, 1}, {-1, 0, 0, 0},
-                    {float(background & 255) / 255, float((background >> 8) & 255) / 255,
-                     float((background >> 16) & 255) / 255, 1}};
+                    {0, 0, 1}, {-1, 0}, {0, 0}};
 #else
         // uvw.z is zero, so the depth the shader forms (uvw.z * 0.018)
         // stays the zero the clear has always written.
-        clear[i] = {{corners[i][0], corners[i][1]}, {0, 0, 0}, {-1, 0, 0, 0},
-                    {float(background & 255) / 255, float((background >> 8) & 255) / 255,
-                     float((background >> 16) & 255) / 255, 1}};
+        clear[i] = {{corners[i][0], corners[i][1]}, {0, 0, 0}, {-1, 0}, {0, 0}};
 #endif
     }
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     const auto submitStart = State::OpaqueClock::now();
     s.frameModelBatches = s.frameEligibleBatches = s.frameOpaqueBatches = 0;
     s.frameModelTris = s.frameEligibleTris = s.frameOpaqueTris = 0;
-    auto* currentFp = s.fp;
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
     s.isolationFrame = {};
 #endif
@@ -1579,6 +1650,10 @@ bool Draw(GpuFrame& frame) {
             sceGxmSetUniformDataF(uniformBuffer, s.vsUniform[i], 0, 1, &values[i]);
     }
 #endif
+    // The fragment program bound on this context. The clear binds it below,
+    // the batch loop rebinds it per program switch, and every draw rewrites
+    // its uniforms through UniformsFor(currentFp).
+    auto* currentFp = s.fp;
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
     if (s.useSpecialized)
         currentFp = s.Fragment(State::Pass::Clear);
@@ -1604,9 +1679,16 @@ bool Draw(GpuFrame& frame) {
     // far depth explicitly before the world's reversed depth test.
     setDepthWrite(SCE_GXM_DEPTH_WRITE_ENABLED);
 #endif
+    // The clear's kind mark and background color are uniforms now; the
+    // three vertices carry position and depth only.
+    const float clearRgba[4] = {
+        float(background & 255) / 255, float((background >> 8) & 255) / 255,
+        float((background >> 16) & 255) / 255, 1};
+    if (const auto* uniforms = s.UniformsFor(currentFp))
+        ok = SetWorldUniforms(ctx, *uniforms, -1.0f, nullptr, 1.0f, -1.0f, clearRgba);
     sceGxmSetVertexStream(ctx, 0, clear);
-    ok = sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16,
-                    vita2d_get_linear_indices(), 3) >= 0;
+    ok = ok && sceGxmDraw(ctx, SCE_GXM_PRIMITIVE_TRIANGLES, SCE_GXM_INDEX_FORMAT_U16,
+                          vita2d_get_linear_indices(), 3) >= 0;
 #endif
 #ifdef SK_VITA_GXM_INDEXED_WORLD
     auto indexedDraw = s.indexedDraws.begin();
@@ -1699,6 +1781,16 @@ bool Draw(GpuFrame& frame) {
 #endif
         }
 #endif
+        // The batch constants left the vertex stream: kind, model size,
+        // sprite blend and hit-flash row reach the fragment program as
+        // uniforms, rewritten per batch against the program now bound.
+        if (const auto* uniforms = s.UniformsFor(currentFp)) {
+            const VertexPackBatch values(b);
+            const float modelSize[2] = {values.modelWidth, values.modelHeight};
+            if (!SetWorldUniforms(ctx, *uniforms, values.kind, modelSize,
+                                  values.blend, values.flash, nullptr))
+                ok = false;
+        }
         setFragmentTexture(&art[i].texture->gxm_tex);
         for (unsigned j=0; j<b.vertexCount && ok;) {
             const unsigned count = std::min(kDrawVertexLimit, b.vertexCount - j);

@@ -3,8 +3,9 @@
 // and up -- while uvw carries pre-divided u/v and invW; these six uniforms
 // are the screen center, 2/size and focal length the CPU projection used
 // to apply in world.cpp's Pack. The depth (invW * 0.018) is formed here,
-// and the fullscreen clear -- mat.x < 0, the mark the fragment shader
-// uses for it -- keeps the far depth it has always written.
+// and the fullscreen clear -- tile.x < 0, the mark the pack writes only on
+// its three corners -- keeps the far depth it has always written; the
+// fragment side recognizes that draw by its kind uniform instead.
 uniform float uCenterX;
 uniform float uCenterY;
 uniform float uScaleX;
@@ -13,29 +14,31 @@ uniform float uFocalX;
 uniform float uFocalY;
 
 void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
-          float4 material : TEXCOORD1, float4 shade : TEXCOORD2,
+          float2 tile : TEXCOORD1, float2 shading : TEXCOORD2,
           out float4 clipPosition : POSITION, out float3 uvw : TEXCOORD0,
-          out float4 mat : TEXCOORD1, out float4 lighting : TEXCOORD2) {
+          out float2 tileOut : TEXCOORD1, out float2 shadingOut : TEXCOORD2) {
     float invW = sampleData.z;
     float sx = uCenterX + position.x * uFocalX * invW;
     float sy = uCenterY - position.y * uFocalY * invW;
-    float depth = material.x < 0.0 ? 0.0 : invW * 0.018;
+    float depth = tile.x < 0.0 ? 0.0 : invW * 0.018;
     clipPosition = float4(sx * uScaleX - 1.0, 1.0 - sy * uScaleY, depth, 1.0);
     uvw = sampleData;
-    mat = material;
-    lighting = shade;
+    tileOut = tile;
+    shadingOut = shading;
 }
 #else
 // Pack's projected x/y; the depth is the same invW * 0.018 it used to
 // store (uvw.z is invW, zero for the clear) and w is the constant one
-// the old layout kept in the stream.
+// the old layout kept in the stream. tile and shading pass straight
+// through: the atlas slot code with its detail step, and the light and
+// fog rungs.
 void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
-          float4 material : TEXCOORD1, float4 shade : TEXCOORD2,
+          float2 tile : TEXCOORD1, float2 shading : TEXCOORD2,
           out float4 clipPosition : POSITION, out float3 uvw : TEXCOORD0,
-          out float4 mat : TEXCOORD1, out float4 lighting : TEXCOORD2) {
+          out float2 tileOut : TEXCOORD1, out float2 shadingOut : TEXCOORD2) {
     clipPosition = float4(position, sampleData.z * 0.018, 1.0);
     uvw = sampleData;
-    mat = material;
-    lighting = shade;
+    tileOut = tile;
+    shadingOut = shading;
 }
 #endif

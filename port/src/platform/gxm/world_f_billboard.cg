@@ -1,6 +1,7 @@
-float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1,
-            uniform sampler2D art : TEXUNIT0) : COLOR {
+// The sprite's alpha is the blend uniform, set per draw in world.cpp.
+float4 main(float3 uvw : TEXCOORD0, uniform sampler2D art : TEXUNIT0,
+            uniform float blend) : COLOR {
     float4 color = tex2D(art, uvw.xy / uvw.z);
     clip(color.a - 0.5);
-    return float4(color.rgb, mat.w);
+    return float4(color.rgb, blend);
 }

@@ -1,34 +1,42 @@
-#ifdef SK_VITA_GXM_SMOOTH_HAZE
-#include "smooth_haze.cginc"
-#endif
-
-float4 main(float3 uvw : TEXCOORD0, float4 mat : TEXCOORD1, float4 shade : TEXCOORD2,
+// The world pass: tile.x is the pack's slot+hue code (see world_f.cg),
+// tile.y the detail step, shading the light and fog rungs. This pass only
+// ever draws kind-0 surfaces, so it declares no batch uniforms.
+float4 main(float3 uvw : TEXCOORD0, float2 tile : TEXCOORD1, float2 shading : TEXCOORD2,
             uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1) : COLOR {
     float2 uv = uvw.xy / uvw.z;
+    // The code sits 8 from both bucket edges (decode = floor(x / 16)), so
+    // the interpolated tile.x floors to the exact integer the pack wrote;
+    // slot and hue then split back into the two values the stream used to
+    // carry.
+    float code = floor(tile.x / 16.0);
+    float hue = floor(code / 256.0);
+    float slot = code - hue * 256.0;
+    float tileRow = floor(slot / 16.0);
+    float2 slotOffset = float2((slot - tileRow * 16.0) * 128.0, tileRow * 128.0);
     // A detail step of 1, 2, 4 or 8 reproduces the surface mask.
-    float2 p = floor(frac(uv / 128.0) * (128.0 / mat.w)) * mat.w;
+    float2 p = floor(frac(uv / 128.0) * (128.0 / tile.y)) * tile.y;
 #ifdef SK_VITA_GXM_HALF
-    half index = (half)tex2D(art, (p + mat.yz + 0.5) / 2048.0).r;
+    half index = (half)tex2D(art, (p + slotOffset + 0.5) / 2048.0).r;
 #else
-    float index = tex2D(art, (p + mat.yz + 0.5) / 2048.0).r;
+    float index = tex2D(art, (p + slotOffset + 0.5) / 2048.0).r;
 #endif
-    float rung = clamp(floor(shade.x / 256.0), 4.0, 63.0) + shade.z;
+    float rung = clamp(floor(shading.x / 256.0), 4.0, 63.0) + hue;
 #ifdef SK_VITA_GXM_SMOOTH_HAZE
-    if (shade.y < 0.0) {
+    if (shading.y < 0.0) {
         float paletteX = index * (255.0 / 256.0) + 0.5 / 256.0;
-        float4 color = HazeSample(palette, paletteX, rung - 4.0, 64.0, 1024.0, HazeLevel(shade.y));
+        float4 color = HazeSample(palette, paletteX, rung - 4.0, 64.0, 1024.0, HazeLevel(shading.y));
         clip(color.a - 0.5);
         return color;
     }
 #endif
-    float level = clamp(floor(shade.y / 4096.0), 0.0, 15.0);
+    float level = clamp(floor(shading.y / 4096.0), 0.0, 15.0);
     float paletteRow = level * 64.0 + rung - 4.0;
     // Point sampling the U8_R atlas returns an index normalized by 255.
 #ifdef SK_VITA_GXM_HALF
     // All 256 bin centers are representable in half, and UNORM8
     // rounding remains well within the half-texel point-sampling margin.
     half paletteX = index * (255.0h / 256.0h) + (0.5h / 256.0h);
-    half4 color = (half4)tex2D(palette, float2(paletteX, (paletteRow + 0.5) / 1024.0));
+    half4 color = tex2D(palette, float2(paletteX, (paletteRow + 0.5) / 1024.0));
     clip(color.a - 0.5h);
 #else
     float4 color = tex2D(palette, float2(index * (255.0 / 256.0) + 0.5 / 256.0,

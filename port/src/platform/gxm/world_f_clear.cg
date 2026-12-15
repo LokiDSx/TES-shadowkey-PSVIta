@@ -1,3 +1,5 @@
-float4 main(float4 shade : TEXCOORD2) : COLOR {
-    return shade;
+// The fullscreen clear: the kind mark and the background color live in
+// the fragment program's uniforms now, so this pass reads no varyings.
+float4 main(uniform float4 clearColor) : COLOR {
+    return clearColor;
 }
