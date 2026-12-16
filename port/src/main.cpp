@@ -13046,6 +13046,29 @@ int main(int argc, char** argv) {
             // nothing. See MenuExecutable::EnsureValidSelection().
             menu->EnsureValidSelection();
             try {
+                // What selects a row: Key 5 first, the softkey second.
+                //
+                // Key 5 is the *shipped* select key, and everything written
+                // around it agrees: menu_executable.h's capture branch calls
+                // slot 8 "the handset's select" (the press that chose
+                // Redefine must lift before capture takes anything), the
+                // engine's enter delay exists because the attack key -- Key
+                // 5 -- is still down when a screen opens over a fight, and
+                // the strings say so outright: 2995 is "Press [KD_5] to
+                // continue", and "[KD_5] is used as a select for menus".
+                // This port's menus never read slot 8, which is why the
+                // Vita's R (RT presses Use Right Action's slot, Key 5)
+                // did nothing under a hint naming it -- and why "Press Key
+                // 5 to continue" was equally untrue on the PC.
+                //
+                // The softkey (Return / Cross) is this port's own confirm
+                // and keeps working. Both slots are consumed on every call
+                // so neither leaves a pending edge for the screen below.
+                auto selectPressed = [&]() {
+                    const bool softkey = input.ConsumeJustPressed(sk::ButtonSlot::LeftSelectionKey);
+                    const bool handset = input.ConsumeJustPressed(sk::ButtonSlot::Key5);
+                    return softkey || handset;
+                };
                 if (menu->awaitingKey()) {
                     // M99: FUN_10075bdc's first branch, ahead of popups and
                     // navigation alike -- see TickKeyCapture.
@@ -13061,7 +13084,7 @@ int main(int argc, char** argv) {
                     }
                     // M131: the popup's tick (0x100767a0) plays the select
                     // sound on either key's press, before acting on it.
-                    if (input.ConsumeJustPressed(sk::ButtonSlot::LeftSelectionKey)) {
+                    if (selectPressed()) {
                         playPlayerSound(kMenuSelectSound);
                         popup->ActivateSelected();
                     }
@@ -13091,7 +13114,7 @@ int main(int argc, char** argv) {
                     if (input.ConsumeJustPressedOrRepeat(sk::ButtonSlot::Down)) gridMove(0, 1);
                     if (input.ConsumeJustPressedOrRepeat(sk::ButtonSlot::Left)) gridMove(-1, 0);
                     if (input.ConsumeJustPressedOrRepeat(sk::ButtonSlot::Right)) gridMove(1, 0);
-                    if (input.ConsumeJustPressed(sk::ButtonSlot::LeftSelectionKey)) {
+                    if (selectPressed()) {
                         playPlayerSound(kMenuSelectSound);
                         if (menu->typedSinceNavigation()) {
                             menu->TryInvoke("Done");
@@ -13171,7 +13194,7 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    if (input.ConsumeJustPressed(sk::ButtonSlot::LeftSelectionKey)) {
+                    if (selectPressed()) {
                         // M10: Enter on a selected Table row fires its own
                         // SetCallback() handler (inventory.s's
                         // SelectedInventoryItem, statsscreen.s's
