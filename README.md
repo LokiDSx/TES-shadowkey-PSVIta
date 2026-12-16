@@ -2,7 +2,8 @@
 
 A decompilation project for **The Elder Scrolls Travels: Shadowkey**
 (Vir2L Studios, 2004), targeting the retail Nokia N-Gage release — and a
-playable PC port built from what it found.
+playable PC port built from what it found. This repository carries the
+**PS Vita** port of that port; its releases here are VPKs.
 
 > **Version 1.0.0 — complete.** The whole game is playable from the opening
 > in Azra to the end of the Crypt of Hearts, on its original data and its
@@ -21,9 +22,32 @@ playable PC port built from what it found.
 
 ## Playing it
 
-Grab the latest zip from [Releases](../../releases), unzip it anywhere, and
-run **Shadowkey.exe**. It will ask for your own copy of the N-Gage game
-files; point it at the folder you extracted them to and press Play.
+### PS Vita (this repository's releases)
+
+Grab `shadowkey-gxm.vpk` from [Releases](../../releases) and install it on a
+jailbroken Vita with VitaShell. It does not include the game, and cannot —
+the game is Bethesda's and the font it draws with is Nokia's. Both are
+yours to supply: copy the N-Gage install's `system/apps/6r51` directory to
+
+    ux0:data/shadowkey/game/        (English)
+    ux0:data/shadowkey/game-rus/    (Russian — the same copy with the
+                                     Russian overlay's six files on top)
+
+and put `Ceurope.gdr` in `ux0:data/shadowkey/fonts/` (without it the game
+still runs, on placeholder glyphs). `ux0:data/shadowkey/language.txt`
+holding `eng` or `rus` picks the tree at boot. Saves, `dragonstar.set` and
+`pc_settings.cfg` are written beside them.
+
+The Vita build locks its frames at 22 in code — a cap the device holds
+steadily, just under the original 25 fps pacing — and **Port Settings**
+carries two extra ON/OFF rows, **God Mode** and **Invisibility** (below).
+
+### PC
+
+Grab the latest zip from [samioan's releases](https://github.com/samioan/shadowkey-remastered/releases),
+unzip it anywhere, and run **Shadowkey.exe**. It will ask for your own copy
+of the N-Gage game files; point it at the folder you extracted them to and
+press Play.
 
 It does not include the game, and cannot — the game is Bethesda's and the
 font it draws with is Nokia's. Both are yours to supply. There is no
@@ -33,9 +57,27 @@ updates itself from the releases above, and asks first.
 
 ### Controls
 
-The N-Gage's own scheme mapped onto a keyboard — the original had a D-pad
-and a numeric keypad, so W/A/S/D is the D-pad and the rest stand in for the
-number keys. All of it is rebindable in **Options → Customize Controls**.
+**PS Vita** — left stick walks and sidesteps, right stick turns and looks;
+the buttons are the game's own actions, so they follow whatever you set in
+**Options → Customize Controls**:
+
+| | |
+|---|---|
+| Left stick | walk forward / backward, sidestep |
+| Right stick | turn left / right, look up / down |
+| D-pad `←` / `→` | turn left / right |
+| D-pad `↑` / `↓` | cycle what is in the right / left hand (in menus: move the selection) |
+| Cross | use — doors, people, chests, pickups; confirm in menus |
+| Circle / Start | open the menu (Save Game is there); back in menus |
+| Square | character manager — inventory, spells, stats |
+| Triangle | jump |
+| L / R | attack with the left / right hand |
+| Select | map |
+
+On the PC keyboard — the N-Gage's own scheme mapped onto a keyboard — the
+original had a D-pad and a numeric keypad, so W/A/S/D is the D-pad and the
+rest stand in for the number keys. All of it is rebindable in
+**Options → Customize Controls**.
 
 | | |
 |---|---|
@@ -66,8 +108,9 @@ the hands, X is the character manager, Back is the map. The buttons follow
 whatever you set in Customize Controls.
 
 **Display settings** — the **Port Settings** page in **Options**, reached
-from both the main menu and the in-game menu. All default to *Original*, which is the
-game exactly as the N-Gage drew it:
+from both the main menu and the in-game menu. The value rows default to
+*Original*, which is the game exactly as the N-Gage drew it, and the two
+cheat rows to *Off*:
 
 - **Resolution** — the 3D view drawn at 2× to 6× the original 176×208, or
   *Auto* to match the window. The HUD, menus and sprites keep their original
@@ -77,24 +120,39 @@ game exactly as the N-Gage drew it:
   you simply see more to each side. The compass banner stays centred, the
   vitals move to the left edge and a weapon to the right; menus keep their
   original shape.
-- **Frame Rate** — 30 to 240, *V-Sync* or *Unlimited*. The game still runs
-  at its original 25 ticks a second, so nothing plays differently; the
-  frames between ticks are interpolated.
-- **Fog** — thicker, thinner (which also draws further), or off.
 - **Mouse Look** — mouse sensitivity, 50% to 300%, or *Off*. On at 100% by
   default: the mouse turns and tilts the view during play, with the pointer
   hidden and held in the window until a menu, the map or a conversation
   opens.
 - **Renderer** — the original software rasterizer, *Direct3D*, or
   *D3D Smooth* (filtered textures) for high resolutions on the graphics card.
+- **God Mode** — ON/OFF: no damage reaches the player — a creature's swing,
+  an arrow, a trap, a fall, lava, a poison and the scripts' own damage all
+  stop at one gate, while healing still gets through.
+- **Invisibility** — ON/OFF: creatures never notice or chase you — an
+  existing chase is dropped at once, and no creature acquires you or fires
+  its OnDetect line. The world draws exactly as it always did.
+
+**Frame Rate** and **Fog** are no longer rows on this page: both values
+still live in `pc_settings.cfg` and still apply — the Vita build locks its
+frames at 22 in code regardless of the stored rate, and the stored fog is
+the floor the Vita's adaptive fog steps from — but nothing on screen edits
+them.
 
 **Multiplayer** — the N-Gage's two-player Bluetooth co-op, carried over a
 local network: one player hosts, the other finds the game or types its
 address, and both play through the campaign together.
 
-Building it yourself: `port\build.bat` for the everyday build (then
+Building it yourself: `port\build.bat` for the everyday PC build (then
 `port\run_tests.ps1` from the repository root), or `port\build_dist.bat` for
-the shipping one. See [`docs/PORT_ROADMAP.md`](docs/PORT_ROADMAP.md) — the
+the shipping one. The Vita VPK is the same CMake project under VitaSDK —
+configure with `-DCMAKE_TOOLCHAIN_FILE="$VITASDK/share/vita.toolchain.cmake"`
+and the offline Cg compiler in `SK_PSP2CGC`, then build the `shadowkey-vpk`
+target (a full configure line is in
+[`port/tools/render-autotest/README.md`](port/tools/render-autotest/README.md)).
+To put the game files on a mounted memory card, `port\install_vita_data.ps1`
+copies both language trees and the fonts for you. See
+[`docs/PORT_ROADMAP.md`](docs/PORT_ROADMAP.md) — the
 port's authoritative record, milestone by milestone.
 
 ## The target
