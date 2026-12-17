@@ -316,6 +316,10 @@ std::vector<Face> CollectFaces(const Zone& zone,
                                 const std::vector<std::pair<int, int>>& visibleTiles,
                                 float cameraWorldX, float cameraWorldY, float cameraWorldZ) {
     std::vector<Face> faces;
+    // Two faces per visible tile is the observed average (floor plus
+    // ceiling, before the wall and bound filters); seeding the capacity
+    // keeps the build out of its repeated growth-and-copy cycle.
+    faces.reserve(visibleTiles.size() * 2);
     for (const std::pair<int, int>& tile : visibleTiles) {
         {
             const int tx = tile.first;
