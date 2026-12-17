@@ -447,6 +447,9 @@ struct State {
     const WorldUniforms* UniformsFor(const SceGxmFragmentProgram* fp) const {
         if (fp == this->fp) return &frag.uniforms;
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
+        // fpNoBlend was patched from the same s.frag.id program, so it
+        // declares the very same uniform parameters as fp does.
+        if (fpNoBlend && fp == fpNoBlend) return &frag.uniforms;
         if (opaqueFp && fp == opaqueFp) return &opaqueFrag.uniforms;
 #endif
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
@@ -472,6 +475,11 @@ struct State {
     Program vert, frag;
     SceGxmVertexProgram* vp = nullptr;
     SceGxmFragmentProgram* fp = nullptr;
+    // The generic program with no blend unit, for batches whose surviving
+    // fragments all carry alpha one (created in Init, chosen in Draw).
+    // Null when unavailable; the sprite's translucent blend is the one
+    // case the blend unit is still needed for.
+    SceGxmFragmentProgram* fpNoBlend = nullptr;
 #ifdef SK_VITA_GXM_VS_TRANSFORM
     // world_v.cg's projection uniforms, resolved once in Init.
     const SceGxmProgramParameter* vsUniform[kVsUniformCount] = {};
@@ -926,6 +934,26 @@ bool Init() {
                       s.useOpaque ? " | requested on | active on" :
                       requested ? " | requested on | shader unavailable, baseline active" :
                                   " | requested off | active off");
+    // The same generic program patched with no blend unit. Every fragment
+    // that survives this shader's clip writes alpha one: the palette and
+    // fog LUTs hold opaque texels (the clip discards the rest) and the
+    // smooth-haze rows blend only against equally opaque rows. src*1 +
+    // dst*0 therefore writes exactly what the blended program writes,
+    // while the hardware skips the blend work. The sprite (kind 3) is the
+    // exception: it returns the batch's translucent blend as alpha, so it
+    // keeps s.fp. The batch loop's program choice lives in this build
+    // path, so the blendless program exists only here too.
+    const bool blendlessRequested =
+        !std::ifstream("ux0:/data/shadowkey/no-gxm-blendless-world").good();
+    if (blendlessRequested &&
+        sceGxmShaderPatcherCreateFragmentProgram(patcher, s.frag.id,
+            SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, worldMsaa, nullptr,
+            s.vert.data(), &s.fpNoBlend) != 0)
+        s.fpNoBlend = nullptr;
+    WriteRenderReport("GXM blendless world mode", 0, 0,
+                      s.fpNoBlend ? " | requested on | active on" :
+                      blendlessRequested ? " | requested on | unavailable, baseline active" :
+                                           " | requested off | active off");
 #endif
 #ifdef SK_VITA_GXM_DRAW_ISOLATION
     s.skipVegetation = std::ifstream("ux0:/data/shadowkey/gxm-skip-cutout-vegetation").good();
@@ -1279,6 +1307,7 @@ void Shutdown() {
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     if (state->opaqueFp) sceGxmShaderPatcherReleaseFragmentProgram(p,state->opaqueFp);
     if (state->opaqueFrag.id) sceGxmShaderPatcherUnregisterProgram(p,state->opaqueFrag.id);
+    if (state->fpNoBlend) sceGxmShaderPatcherReleaseFragmentProgram(p,state->fpNoBlend);
 #endif
     if (state->fp) sceGxmShaderPatcherReleaseFragmentProgram(p,state->fp);
     if (state->vp) sceGxmShaderPatcherReleaseVertexProgram(p,state->vp);
@@ -1737,7 +1766,17 @@ bool Draw(GpuFrame& frame) {
         s.frameModelTris += model ? b.vertexCount / 3 : 0;
         s.frameEligibleTris += eligible ? b.vertexCount / 3 : 0;
         s.frameOpaqueTris += opaqueSubmitted ? b.vertexCount / 3 : 0;
-        auto* fp = opaque ? s.opaqueFp : s.fp;
+        // Only the sprite needs the blend unit: its surviving fragments
+        // carry the batch's translucent alpha, while every other kind's
+        // carry one (see the blendless program in Init), so the blendless
+        // program renders them with identical output. A smooth-haze
+        // surface can lerp two palette rows across the clip, so it keeps
+        // the blended program.
+        const bool blendNeeded = b.kind == GpuBatch::Kind::Billboard ||
+                                 (b.kind == GpuBatch::Kind::Surface &&
+                                  SmoothHazeEnabled());
+        auto* fp = opaque ? s.opaqueFp
+                          : (blendNeeded || !s.fpNoBlend ? s.fp : s.fpNoBlend);
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
         if (s.useSpecialized) {
             switch (b.kind) {
