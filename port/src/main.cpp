@@ -13303,6 +13303,16 @@ int main(int argc, char** argv) {
     using FrameClock = std::chrono::steady_clock;
     FrameClock::time_point lastTickAt = FrameClock::now();
     FrameClock::time_point nextFrameAt = lastTickAt;
+#ifdef SK_VITA_RENDER_REPORT
+    // What the frame-stage lines leave out of the frame: the gameplay tick
+    // and the interpolation build that sit in the gap between rendered
+    // frames. Sampled here so the shipping log can show where that gap goes.
+    double tickReportMs = 0;
+    unsigned tickReportSamples = 0;
+    double interpReportMs = 0;
+    unsigned interpReportSamples = 0;
+    FrameClock::time_point tickReportWindow = lastTickAt;
+#endif
     sk::Camera interpCamera;
     std::vector<sk::PlacedEntity> interpEntities;
     std::vector<sk::SpriteBillboard> interpBillboards;
@@ -13386,6 +13396,28 @@ int main(int argc, char** argv) {
             sk::BeginMeasuredTick(lastTickAt);
 #endif
             runTick();
+#ifdef SK_VITA_RENDER_REPORT
+            const auto tickDone = FrameClock::now();
+            tickReportMs +=
+                std::chrono::duration<double, std::milli>(tickDone - lastTickAt).count();
+            ++tickReportSamples;
+            if (tickDone - tickReportWindow >= std::chrono::seconds(5)) {
+                char tickDetail[128];
+                std::snprintf(tickDetail, sizeof(tickDetail),
+                              " | interp mean %.2f ms over %u frames",
+                              interpReportSamples
+                                  ? interpReportMs / interpReportSamples
+                                  : 0.0,
+                              interpReportSamples);
+                sk::WriteRenderReport("GXM tick", tickReportSamples, tickReportMs,
+                                      tickDetail);
+                tickReportMs = 0;
+                tickReportSamples = 0;
+                interpReportMs = 0;
+                interpReportSamples = 0;
+                tickReportWindow = tickDone;
+            }
+#endif
 #if defined(SK_VITA_GXM_PROBE_CULL) || defined(SK_VITA_GXM_COMBINED_RENDER)
             sk::EndMeasuredTick(FrameClock::now());
             if (wasGameplay && !tickWasGameplay) {
@@ -13406,7 +13438,15 @@ int main(int argc, char** argv) {
         if (!frameDue(now, fps)) return;
         const float alpha = std::chrono::duration<float>(now - lastTickAt).count() /
                             std::chrono::duration<float>(sk::GameClock::kTickInterval).count();
+#ifdef SK_VITA_RENDER_REPORT
+        const auto interpStart = FrameClock::now();
+#endif
         gameplayFrames.Build(alpha, interpCamera, interpEntities, interpBillboards);
+#ifdef SK_VITA_RENDER_REPORT
+        interpReportMs +=
+            std::chrono::duration<double, std::milli>(FrameClock::now() - interpStart).count();
+        ++interpReportSamples;
+#endif
         // M125: the mouse's share of the view is not interpolated. A frame
         // between ticks is drawn up to a tick behind the latest one, which
         // is invisible for walking and turning keys but makes a mouse feel
