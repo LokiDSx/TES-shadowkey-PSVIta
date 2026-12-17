@@ -415,6 +415,9 @@ struct State {
     GeometryStats geometryStats{};
     std::vector<IndexedDraw> indexedDraws;
 #endif
+    // The frame's per-batch art lookups, kept across Draw calls: the
+    // contents are refilled every frame, the heap block is not.
+    std::vector<BatchArt> art;
 #ifdef SK_VITA_GXM_STATE_CACHE_AB
     bool useStateCache = false;
     StateCacheStats stateCacheStats{};
@@ -1420,7 +1423,10 @@ bool Draw(GpuFrame& frame) {
 #else
     if (!Resize(s.scene,(frame.width+7)&~7,frame.height,true) || !UploadZone(*frame.zone)) return false;
 #endif
-    std::vector<BatchArt> art;
+    // Reused across frames; the fill below rewrites every entry, so only
+    // the capacity needs to track the batch count.
+    auto& art = s.art;
+    art.clear();
     art.reserve(frame.batches.size());
 #if defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER) || \
     defined(SK_VITA_GXM_OPAQUE_MODELS)
