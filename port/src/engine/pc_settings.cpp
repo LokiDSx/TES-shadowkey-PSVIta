@@ -16,7 +16,9 @@ namespace {
 // they draw in the same LatinBold12 face as every row around them.
 struct Labels {
     const char* resolution;
+    const char* frameRate;
     const char* original;
+    const char* unlimited;
     const char* aspect;  // M120
     const char* off;     // M125
     const char* mouseLook;  // M125
@@ -28,18 +30,18 @@ struct Labels {
     const char* on;
 };
 constexpr Labels kLabels[] = {
-    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Auto Center", "Renderer", "Port Settings",
-     "God Mode", "Invisibility", "On"},
-    {"Resoluci\xf3n", "Original", "Formato", "No", "Vista rat\xf3n", "Centrado auto", "Render", "Ajustes de PC",
-     "God Mode", "Invisibilidad", "S\xED"},
-    {"Aufl\xf6sung", "Original", "Format", "Aus", "Mausblick", "Autozentrierung", "Renderer", "PC-Einstellungen",
-     "God Mode", "Unsichtbarkeit", "Ein"},
-    {"R\xe9solution", "Originale", "Format", "Non", "Vue souris", "Recentrage auto", "Rendu", "Options PC",
-     "God Mode", "Invisibilit\xE9", "Oui"},
-    {"Risoluzione", "Originale", "Formato", "No", "Visuale mouse", "Recentraggio auto", "Rendering", "Opzioni PC",
-     "God Mode", "Invisibilit\xE0", "S\xEC"},
-    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Auto Center", "Renderer", "Port Settings",
-     "God Mode", "Invisibility", "On"},
+    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look",
+     "Auto Center", "Renderer", "Port Settings", "God Mode", "Invisibility", "On"},
+    {"Resoluci\xf3n", "Fotogramas", "Original", "Ilimitado", "Formato", "No", "Vista rat\xf3n",
+     "Centrado auto", "Render", "Ajustes de PC", "God Mode", "Invisibilidad", "S\xED"},
+    {"Aufl\xf6sung", "Bildrate", "Original", "Unbegrenzt", "Format", "Aus", "Mausblick",
+     "Autozentrierung", "Renderer", "PC-Einstellungen", "God Mode", "Unsichtbarkeit", "Ein"},
+    {"R\xe9solution", "Images/s", "Originale", "Illimit\xe9", "Format", "Non", "Vue souris",
+     "Recentrage auto", "Rendu", "Options PC", "God Mode", "Invisibilit\xE9", "Oui"},
+    {"Risoluzione", "Fotogrammi", "Originale", "Illimitati", "Formato", "No", "Visuale mouse",
+     "Recentraggio auto", "Rendering", "Opzioni PC", "God Mode", "Invisibilit\xE0", "S\xEC"},
+    {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look",
+     "Auto Center", "Renderer", "Port Settings", "God Mode", "Invisibility", "On"},
 };
 
 const Labels& LabelsFor(int language) {
@@ -106,6 +108,13 @@ std::string ResolutionValueText(int scale, int language) {
     if (scale == kResolutionAuto) return "Auto";
     return std::to_string(Backbuffer::kWidth * scale) + "x" +
            std::to_string(Backbuffer::kHeight * scale);
+}
+
+std::string FrameRateValueText(int fps, int language) {
+    if (fps == kFrameRateOriginal) return LabelsFor(language).original;
+    if (fps == kFrameRateVSync) return "V-Sync";
+    if (fps == kFrameRateUnlimited) return LabelsFor(language).unlimited;
+    return std::to_string(fps);
 }
 
 std::string MouseLookValueText(int percent, int language) {
@@ -213,6 +222,8 @@ bool PcSettingsStore::Save() const {
                  "# resolution: 1 = original 176x208, 0 = auto (follow the window), 2..6 = "
                  "that multiple\n"
                  "# framerate: 25 = original, -1 = v-sync, 0 = unlimited, else frames a second\n"
+                 "#      (the Vita build's row offers only 17 and 20, and its lock in code\n"
+                 "#      reads any other stored value as the 17 default)\n"
                  "# aspect: 0 = original, -1 = auto (fill the window), else w*100+h "
                  "(1609 = 16:9)\n"
                  "# fog: density in percent of the original, 100 = original, 0 = off -- kept\n"
@@ -239,6 +250,10 @@ std::string PcSettingsStore::RowText(int row, int language) const {
     if (row == kRowResolution) {
         return std::string(labels.resolution) + ": " +
                ResolutionValueText(settings_.resolutionScale(), language);
+    }
+    if (row == kRowFrameRate) {
+        return std::string(labels.frameRate) + ": " +
+               FrameRateValueText(settings_.frameRate(), language);
     }
     if (row == kRowAspect) {
         return std::string(labels.aspect) + ": " + AspectValueText(settings_.aspect(), language);
@@ -268,6 +283,8 @@ std::string PcSettingsStore::RowText(int row, int language) const {
 void PcSettingsStore::Cycle(int row, int delta) {
     if (row == kRowResolution) {
         settings_.resolutionIndex = Wrap(settings_.resolutionIndex + delta, kResolutionOptionCount);
+    } else if (row == kRowFrameRate) {
+        settings_.frameRateIndex = Wrap(settings_.frameRateIndex + delta, kFrameRateOptionCount);
     } else if (row == kRowAspect) {
         settings_.aspectIndex = Wrap(settings_.aspectIndex + delta, kAspectOptionCount);
     } else if (row == kRowMouseLook) {

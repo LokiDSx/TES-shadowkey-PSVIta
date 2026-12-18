@@ -4118,18 +4118,17 @@ bool StartFullscreen() {
     return !(fromEnvironment && fromEnvironment[0] == '0');
 }
 
-// The Vita build's frame lock. The cap lives in code, not in the Frame Rate
-// row: the simulation runs on the original 40ms tick, and a cap this device
-// holds reads steadier than one it falls short of. 22 is that cap -- just
-// under Original's 25, so pacing (frameDue below) still interpolates between
-// ticks the same way. Every setting above the lock, and V-Sync and
-// Unlimited, which pace nothing, run at 22; the Options row keeps showing
-// what was chosen. Other builds keep their free choice.
-constexpr int kFrameRateLock = 22;
-
+// The Vita build's frame lock. The Frame Rate row offers the device's own
+// two rates -- 17 by default, 20 for a smoother view (pc_settings.h's
+// kFrameRates) -- and the simulation runs on the original 40ms tick
+// either way, so this is pacing only. Anything else reaching here -- a
+// stale cfg written against the old list (22, 25), V-Sync, Unlimited --
+// reads as the default 17, so an upgraded install lands on it too.
+// Other builds keep their free choice.
 int LockedFrameRate(int fps) {
 #ifdef SK_VITA
-    if (fps > kFrameRateLock || fps <= 0) return kFrameRateLock;
+    if (fps == sk::kFrameRateVitaMax) return sk::kFrameRateVitaMax;
+    return sk::kFrameRateVitaDefault;
 #endif
     return fps;
 }

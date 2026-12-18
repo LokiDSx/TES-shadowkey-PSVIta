@@ -41,14 +41,20 @@ constexpr int kMaxRenderScale = 6;
 constexpr int kFrameRateOriginal = 25;
 constexpr int kFrameRateVSync = -1;
 constexpr int kFrameRateUnlimited = 0;
-// 22 is the cap the Vita build runs at: the device misses the original 25,
-// and a cap it holds reads steadier than one it falls short of. It sits
-// just under Original so the pacing (main.cpp's frameDue) interpolates the
-// same way, and the adaptive fog's ceiling stays below it (see there).
+#ifdef SK_VITA
+// The Vita build's own pair: 17 by default -- a rate the device holds
+// every frame, below the original 25 -- and 20 for a smoother view. The
+// simulation runs on its own 40ms tick either way, so this is pacing
+// only; LockedFrameRate maps any other stored value onto the default.
+constexpr int kFrameRateVitaDefault = 17;
+constexpr int kFrameRateVitaMax = 20;
+constexpr int kFrameRates[] = {kFrameRateVitaDefault, kFrameRateVitaMax};
+#else
 constexpr int kFrameRates[] = {kFrameRateOriginal, 22,        kFrameRateVSync,
                                30,                 60,        75,
                                120,                144,       165,
                                240,                kFrameRateUnlimited};
+#endif
 constexpr int kFrameRateOptionCount =
     static_cast<int>(sizeof(kFrameRates) / sizeof(kFrameRates[0]));
 
@@ -117,7 +123,7 @@ constexpr int kRendererOptionCount = static_cast<int>(sizeof(kRenderers) / sizeo
 
 struct PcSettings {
     int resolutionIndex = 0;  // into kResolutionScales; 0 = Original
-    int frameRateIndex = 0;   // into kFrameRates; 0 = Original
+    int frameRateIndex = 0;   // into kFrameRates; 0 = Original (17 on Vita)
     int aspectIndex = 1;      // into kAspectRatios; 1 = Auto (a clean install fills the screen)
     int fogIndex = 0;         // into kFogDensities; 0 = Original (M123)
     int mouseLookIndex = 0;   // into kMouseLookSensitivities; 0 = 100% (M125)
@@ -219,18 +225,16 @@ public:
         // the player's own floor, and the port's adaptive fog steps it
         // from there (main.cpp's UpdateAdaptiveFog). Nothing on screen
         // changes it.
-        // Frame Rate is not a row either: the Vita build locks its frames
-        // in code (main.cpp's LockedFrameRate), and the file's value only
-        // feeds the pacing that lock overrides. Nothing on screen edits it.
-        kRowMouseLook = 2,   // M125
+        kRowFrameRate = 2,  // back: the Vita row offers 17 and 20
+        kRowMouseLook = 3,  // M125
         // Auto Center: ON/OFF, like the cheat rows -- whether the camera's
         // pitch eases back to level on its own (main.cpp's pitch decay).
-        kRowAutoCenter = 3,
-        kRowRenderer = 4,    // M129
+        kRowAutoCenter = 4,
+        kRowRenderer = 5,   // M129
         // The port's cheat switches: ON/OFF rows, no option list.
-        kRowGodMode = 5,
-        kRowInvisible = 6,
-        kRowCount = 7
+        kRowGodMode = 6,
+        kRowInvisible = 7,
+        kRowCount = 8
     };
     int RowCount() const override { return kRowCount; }
     bool godMode() const override { return settings_.godMode; }
@@ -252,6 +256,7 @@ private:
 
 // The value half of a row, in `language` -- exposed for the smoke test.
 std::string ResolutionValueText(int scale, int language);
+std::string FrameRateValueText(int fps, int language);
 std::string AspectValueText(int aspect, int language);
 std::string MouseLookValueText(int percent, int language);
 std::string RendererValueText(int renderer, int language);  // M129

@@ -96,9 +96,10 @@ int main(int argc, char** argv) {
               "a first run is Original / Original / Auto");
         Check(store.RowText(0, 0) == "Resolution: Original" &&
                   store.RowText(1, 0) == "Aspect Ratio: Auto" &&
-                  store.RowText(2, 0) == "Mouse Look: 100%",
+                  store.RowText(2, 0) == "Frame Rate: Original" &&
+                  store.RowText(3, 0) == "Mouse Look: 100%",
               "and reads \"Resolution: Original\", \"Aspect Ratio: Auto\", "
-              "\"Mouse Look: 100%\"");
+              "\"Frame Rate: Original\", \"Mouse Look: 100%\"");
         store.Cycle(0, 1);
         Check(store.settings().resolutionScale() == sk::kResolutionAuto &&
                   store.RowText(0, 0) == "Resolution: Auto",
@@ -108,6 +109,16 @@ int main(int argc, char** argv) {
         store.Cycle(0, -3);
         Check(store.settings().resolutionScale() == 6 && store.RowText(0, 0) == "Resolution: 1056x1248",
               "and wraps backwards from Original to 1056x1248 (6x)");
+        store.Cycle(2, 1);
+        Check(store.RowText(2, 0) == "Frame Rate: 22", "Frame Rate steps Original -> 22");
+        store.Cycle(2, 1);
+        Check(store.RowText(2, 0) == "Frame Rate: V-Sync", "-> V-Sync");
+        store.Cycle(2, 2);
+        Check(store.settings().frameRate() == 60 && store.RowText(2, 0) == "Frame Rate: 60",
+              "-> 30 -> 60");
+        store.Cycle(2, -5);
+        Check(store.RowText(2, 0) == "Frame Rate: Unlimited",
+              "and wraps backwards past Original to Unlimited");
         store.Cycle(1, 1);
         Check(store.settings().aspect() == 403 && store.RowText(1, 0) == "Aspect Ratio: 4:3",
               "Aspect Ratio steps Auto -> 4:3");
@@ -118,9 +129,10 @@ int main(int argc, char** argv) {
         Check(store.settings().originalAspect(), "-> 21:9 -> and wraps to Original");
 
         Check(store.RowText(0, 2) == "Aufl\xF6sung: 1056x1248" &&
-                  store.RowText(2, 3) == "Vue souris: 100%" &&
+                  store.RowText(2, 3) == "Images/s: Illimit\xE9" &&
                   store.RowText(1, 2) == "Format: Original" &&
-                  store.RowText(2, 9) == "Mouse Look: 100%",
+                  store.RowText(2, 9) == "Frame Rate: Unlimited" &&
+                  store.RowText(3, 3) == "Vue souris: 100%",
               "labels follow the language, in Latin-1; an unknown language reads English");
 
         // Round trip, by value.
@@ -128,11 +140,12 @@ int main(int argc, char** argv) {
         std::remove(path.c_str());
         sk::PcSettingsStore writer(path);
         writer.Cycle(0, 3);  // 3x
+        writer.Cycle(2, 8);  // 165
         writer.Cycle(1, 4);  // 21:9 (from the Auto default)
         sk::PcSettingsStore reader(path);
         Check(reader.Load() && reader.settings().resolutionScale() == 3 &&
-                  reader.settings().aspect() == 2109,
-              "a change is written at once and reads back (3x, 21:9)");
+                  reader.settings().frameRate() == 165 && reader.settings().aspect() == 2109,
+              "a change is written at once and reads back (3x, 165, 21:9)");
         {
             std::ofstream f(path);
             f << "framerate=144\nsomething_new=5\nresolution=13\naspect=1234\n";
@@ -356,24 +369,25 @@ int main(int argc, char** argv) {
         options->ActivateSelected();
         options->EnsureValidSelection();
         const auto& page = options->rows();
-        Check(options->portSettingsOpen() && page.size() == 11 && page[0].portRole == 3 &&
-                  RowLabel(page[0], strings) == "Port Settings" && page[10].portRole == 2 &&
-                  RowLabel(page[10], strings) == "Back" && options->selectedItem() == 3,
-              "Enter opens the page: title, spacer, seven settings, spacer, Back; cursor on the first");
-        const int resRow = 2, aspectRow = 3, mouseRow = 4, autoRow = 5, rendererRow = 6,
-                   godRow = 7, invisRow = 8;
+        Check(options->portSettingsOpen() && page.size() == 12 && page[0].portRole == 3 &&
+                  RowLabel(page[0], strings) == "Port Settings" && page[11].portRole == 2 &&
+                  RowLabel(page[11], strings) == "Back" && options->selectedItem() == 3,
+              "Enter opens the page: title, spacer, eight settings, spacer, Back; cursor on the first");
+        const int resRow = 2, aspectRow = 3, rateRow = 4, mouseRow = 5, autoRow = 6,
+                   rendererRow = 7, godRow = 8, invisRow = 9;
         Check(RowLabel(page[resRow], strings) == "Resolution: Original" &&
                   RowLabel(page[aspectRow], strings) == "Aspect Ratio: Auto" &&
+                  RowLabel(page[rateRow], strings) == "Frame Rate: Original" &&
                   RowLabel(page[mouseRow], strings) == "Mouse Look: 100%" &&
                   RowLabel(page[autoRow], strings) == "Auto Center: Off" &&
                   RowLabel(page[rendererRow], strings) == "Renderer: Original" &&
                   RowLabel(page[godRow], strings) == "God Mode: Off" &&
                   RowLabel(page[invisRow], strings) == "Invisibility: Off",
-              "the seven rows read their defaults");
+              "the eight rows read their defaults");
         // options.s's rows start at SetStartCoord's 0x32 and step 0xc; the
         // last must end above its footer text at y=195.
-        Check(0x32 + 10 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
-                                             std::to_string(0x32 + 10 * 0xc) + ")");
+        Check(0x32 + 11 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
+                                             std::to_string(0x32 + 11 * 0xc) + ")");
 
         options->ActivateSelected();
         Check(store.settings().resolutionScale() == sk::kResolutionAuto &&
@@ -386,6 +400,11 @@ int main(int argc, char** argv) {
         Check(store.settings().aspect() == 1609 &&
                   RowLabel(options->rows()[aspectRow], strings) == "Aspect Ratio: 16:9",
               "Down, Right x3: Aspect Ratio 16:9");
+        options->MoveSelection(1);  // Frame Rate
+        options->CycleSelectedCombo(1);
+        Check(store.settings().frameRate() == 22 &&
+                  RowLabel(options->rows()[rateRow], strings) == "Frame Rate: 22",
+              "Down then Right: Frame Rate 22");
         options->MoveSelection(1);
         options->CycleSelectedCombo(1);
         Check(store.settings().mouseLookPercent() == 150 &&
@@ -421,7 +440,7 @@ int main(int argc, char** argv) {
         // The page's own Back row does the same.
         options->ActivateSelected();
         guard = 0;
-        while (options->selectedItem() != 11 && guard++ < 20) options->MoveSelection(1);
+        while (options->selectedItem() != 12 && guard++ < 20) options->MoveSelection(1);
         options->ActivateSelected();
         Check(!options->portSettingsOpen() && options->selectedItem() == linkRow + 1,
               "so does the page's Back row");
@@ -449,6 +468,7 @@ int main(int argc, char** argv) {
         Check(options->portSettingsOpen() &&
                   RowLabel(options->rows()[resRow], strings) == "Aufl\xF6sung: Original" &&
                   RowLabel(options->rows()[aspectRow], strings) == "Format: 16:9" &&
+                  RowLabel(options->rows()[rateRow], strings) == "Bildrate: 22" &&
                   RowLabel(options->rows()[mouseRow], strings) == "Mausblick: 150%" &&
                   RowLabel(options->rows()[autoRow], strings) == "Autozentrierung: Aus" &&
                   RowLabel(options->rows()[godRow], strings) == "God Mode: Ein",
@@ -527,7 +547,8 @@ int main(int argc, char** argv) {
                     s.frameRateIndex = i;
                     sk::PcSettingsStore probe;
                     probe.Set(s);
-                    const std::string t = probe.RowText(2, lang);
+                    const std::string t =
+                        probe.RowText(sk::PcSettingsStore::kRowFrameRate, lang);
                     if (sk::BitmapFont::TextWidth(t) > widest) {
                         widest = sk::BitmapFont::TextWidth(t);
                         widestText = t;
