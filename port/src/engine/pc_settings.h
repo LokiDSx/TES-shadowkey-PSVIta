@@ -128,6 +128,12 @@ struct PcSettings {
     bool godMode = false;    // no incoming damage reaches the player
     bool invisible = false;  // creatures never notice or chase the player
 
+    // Auto Center: the engine's own pitch return-to-level (`FUN_10068814`)
+    // runs only while this is on; off, the camera holds the angle the
+    // player left it at. Off on a clean install -- the row exists so the
+    // original behaviour stays one step away.
+    bool autoCenter = false;
+
     int resolutionScale() const { return kResolutionScales[resolutionIndex]; }
     int frameRate() const { return kFrameRates[frameRateIndex]; }
     int aspect() const { return kAspectRatios[aspectIndex]; }
@@ -216,12 +222,15 @@ public:
         // Frame Rate is not a row either: the Vita build locks its frames
         // in code (main.cpp's LockedFrameRate), and the file's value only
         // feeds the pacing that lock overrides. Nothing on screen edits it.
-        kRowMouseLook = 2,  // M125
-        kRowRenderer = 3,   // M129
+        kRowMouseLook = 2,   // M125
+        // Auto Center: ON/OFF, like the cheat rows -- whether the camera's
+        // pitch eases back to level on its own (main.cpp's pitch decay).
+        kRowAutoCenter = 3,
+        kRowRenderer = 4,    // M129
         // The port's cheat switches: ON/OFF rows, no option list.
-        kRowGodMode = 4,
-        kRowInvisible = 5,
-        kRowCount = 6
+        kRowGodMode = 5,
+        kRowInvisible = 6,
+        kRowCount = 7
     };
     int RowCount() const override { return kRowCount; }
     bool godMode() const override { return settings_.godMode; }

@@ -11469,7 +11469,10 @@ int main(int argc, char** argv) {
                         // under the crosshair still holds it.
                         gamePitchHeld = false;
                     }
-                    if (!gamePitchHeld) {
+                    if (!gamePitchHeld && pcSettings.settings().autoCenter) {
+                        // Auto Center row: off (the default), the pitch
+                        // stays where the player left it; on, the original
+                        // engine's return-to-level runs as it always did.
                         gameCamera.pitch -= gameCamera.pitch * kPitchDecayPerTick;
                     }
                 } else {

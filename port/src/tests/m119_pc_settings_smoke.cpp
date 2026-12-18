@@ -189,6 +189,26 @@ int main(int argc, char** argv) {
             std::remove(path.c_str());
         }
 
+        // Auto Center: off on a first run -- the pitch holds where the
+        // player leaves it -- and it flips and round-trips like the cheats.
+        {
+            sk::PcSettingsStore a(path);
+            Check(!a.settings().autoCenter &&
+                      a.RowText(sk::PcSettingsStore::kRowAutoCenter, 0) == "Auto Center: Off" &&
+                      a.RowText(sk::PcSettingsStore::kRowAutoCenter, 2) ==
+                          "Autozentrierung: Aus",
+                  "Auto Center defaults to Off, labelled per language");
+            a.Cycle(sk::PcSettingsStore::kRowAutoCenter, 1);
+            Check(a.settings().autoCenter &&
+                      a.RowText(sk::PcSettingsStore::kRowAutoCenter, 0) == "Auto Center: On",
+                  "one step turns it on");
+            sk::PcSettingsStore ar(path);
+            Check(ar.Load() && ar.settings().autoCenter, "and the file reads it back");
+            a.Cycle(sk::PcSettingsStore::kRowAutoCenter, -1);
+            Check(!a.settings().autoCenter, "a step back turns it off");
+            std::remove(path.c_str());
+        }
+
         // M126: with mouse look on, the turn keys sidestep -- through the
         // binding table, and only then.
         {
@@ -336,23 +356,24 @@ int main(int argc, char** argv) {
         options->ActivateSelected();
         options->EnsureValidSelection();
         const auto& page = options->rows();
-        Check(options->portSettingsOpen() && page.size() == 10 && page[0].portRole == 3 &&
-                  RowLabel(page[0], strings) == "Port Settings" && page[9].portRole == 2 &&
-                  RowLabel(page[9], strings) == "Back" && options->selectedItem() == 3,
-              "Enter opens the page: title, spacer, six settings, spacer, Back; cursor on the first");
-        const int resRow = 2, aspectRow = 3, mouseRow = 4, rendererRow = 5, godRow = 6,
-                   invisRow = 7;
+        Check(options->portSettingsOpen() && page.size() == 11 && page[0].portRole == 3 &&
+                  RowLabel(page[0], strings) == "Port Settings" && page[10].portRole == 2 &&
+                  RowLabel(page[10], strings) == "Back" && options->selectedItem() == 3,
+              "Enter opens the page: title, spacer, seven settings, spacer, Back; cursor on the first");
+        const int resRow = 2, aspectRow = 3, mouseRow = 4, autoRow = 5, rendererRow = 6,
+                   godRow = 7, invisRow = 8;
         Check(RowLabel(page[resRow], strings) == "Resolution: Original" &&
                   RowLabel(page[aspectRow], strings) == "Aspect Ratio: Auto" &&
                   RowLabel(page[mouseRow], strings) == "Mouse Look: 100%" &&
+                  RowLabel(page[autoRow], strings) == "Auto Center: Off" &&
                   RowLabel(page[rendererRow], strings) == "Renderer: Original" &&
                   RowLabel(page[godRow], strings) == "God Mode: Off" &&
                   RowLabel(page[invisRow], strings) == "Invisibility: Off",
-              "the six rows read their defaults");
+              "the seven rows read their defaults");
         // options.s's rows start at SetStartCoord's 0x32 and step 0xc; the
         // last must end above its footer text at y=195.
-        Check(0x32 + 9 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
-                                             std::to_string(0x32 + 9 * 0xc) + ")");
+        Check(0x32 + 10 * 0xc + 12 < 195, "the page's last row ends above the footer (y " +
+                                             std::to_string(0x32 + 10 * 0xc) + ")");
 
         options->ActivateSelected();
         Check(store.settings().resolutionScale() == sk::kResolutionAuto &&
@@ -370,6 +391,13 @@ int main(int argc, char** argv) {
         Check(store.settings().mouseLookPercent() == 150 &&
                   RowLabel(options->rows()[mouseRow], strings) == "Mouse Look: 150%",
               "Down then Right: Mouse Look 150%");
+        options->MoveSelection(1);  // Auto Center
+        options->CycleSelectedCombo(1);
+        Check(store.settings().autoCenter &&
+                  RowLabel(options->rows()[autoRow], strings) == "Auto Center: On",
+              "Down then Right: Auto Center On");
+        options->CycleSelectedCombo(1);
+        Check(!store.settings().autoCenter, "Right again turns it back off");
         options->MoveSelection(1);  // Renderer
         options->MoveSelection(1);  // God Mode
         options->CycleSelectedCombo(1);
@@ -393,7 +421,7 @@ int main(int argc, char** argv) {
         // The page's own Back row does the same.
         options->ActivateSelected();
         guard = 0;
-        while (options->selectedItem() != 10 && guard++ < 20) options->MoveSelection(1);
+        while (options->selectedItem() != 11 && guard++ < 20) options->MoveSelection(1);
         options->ActivateSelected();
         Check(!options->portSettingsOpen() && options->selectedItem() == linkRow + 1,
               "so does the page's Back row");
@@ -422,6 +450,7 @@ int main(int argc, char** argv) {
                   RowLabel(options->rows()[resRow], strings) == "Aufl\xF6sung: Original" &&
                   RowLabel(options->rows()[aspectRow], strings) == "Format: 16:9" &&
                   RowLabel(options->rows()[mouseRow], strings) == "Mausblick: 150%" &&
+                  RowLabel(options->rows()[autoRow], strings) == "Autozentrierung: Aus" &&
                   RowLabel(options->rows()[godRow], strings) == "God Mode: Ein",
               "and the page reads in German, values kept");
         options->ClosePortSettings();

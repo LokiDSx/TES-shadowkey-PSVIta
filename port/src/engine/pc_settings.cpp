@@ -20,6 +20,7 @@ struct Labels {
     const char* aspect;  // M120
     const char* off;     // M125
     const char* mouseLook;  // M125
+    const char* autoCenter; // the pitch return-to-level switch
     const char* renderer;   // M129
     const char* page;       // M133: the Options row and the page title
     const char* godMode;    // the cheat rows
@@ -27,18 +28,18 @@ struct Labels {
     const char* on;
 };
 constexpr Labels kLabels[] = {
-    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings", "God Mode",
-     "Invisibility", "On"},
-    {"Resoluci\xf3n", "Original", "Formato", "No", "Vista rat\xf3n", "Render", "Ajustes de PC", "God Mode",
-     "Invisibilidad", "S\xED"},
-    {"Aufl\xf6sung", "Original", "Format", "Aus", "Mausblick", "Renderer", "PC-Einstellungen", "God Mode",
-     "Unsichtbarkeit", "Ein"},
-    {"R\xe9solution", "Originale", "Format", "Non", "Vue souris", "Rendu", "Options PC", "God Mode",
-     "Invisibilit\xE9", "Oui"},
-    {"Risoluzione", "Originale", "Formato", "No", "Visuale mouse", "Rendering", "Opzioni PC", "God Mode",
-     "Invisibilit\xE0", "S\xEC"},
-    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Renderer", "Port Settings", "God Mode",
-     "Invisibility", "On"},
+    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Auto Center", "Renderer", "Port Settings",
+     "God Mode", "Invisibility", "On"},
+    {"Resoluci\xf3n", "Original", "Formato", "No", "Vista rat\xf3n", "Centrado auto", "Render", "Ajustes de PC",
+     "God Mode", "Invisibilidad", "S\xED"},
+    {"Aufl\xf6sung", "Original", "Format", "Aus", "Mausblick", "Autozentrierung", "Renderer", "PC-Einstellungen",
+     "God Mode", "Unsichtbarkeit", "Ein"},
+    {"R\xe9solution", "Originale", "Format", "Non", "Vue souris", "Recentrage auto", "Rendu", "Options PC",
+     "God Mode", "Invisibilit\xE9", "Oui"},
+    {"Risoluzione", "Originale", "Formato", "No", "Visuale mouse", "Recentraggio auto", "Rendering", "Opzioni PC",
+     "God Mode", "Invisibilit\xE0", "S\xEC"},
+    {"Resolution", "Original", "Aspect Ratio", "Off", "Mouse Look", "Auto Center", "Renderer", "Port Settings",
+     "God Mode", "Invisibility", "On"},
 };
 
 const Labels& LabelsFor(int language) {
@@ -187,6 +188,8 @@ bool PcSettingsStore::Load() {
             settings_.godMode = value != 0;
         } else if (std::strcmp(key, "invisible") == 0) {
             settings_.invisible = value != 0;
+        } else if (std::strcmp(key, "autocenter") == 0) {
+            settings_.autoCenter = value != 0;
         }
     }
     std::fclose(f);
@@ -219,11 +222,14 @@ bool PcSettingsStore::Save() const {
                  "# renderer: 0 = original (software), 1 = Direct3D 11, 2 = Direct3D 11 with "
                  "smooth textures\n"
                  "# god / invisible: the port's cheat switches, 1 = on\n"
+                 "# autocenter: 1 = the camera's pitch eases back to level on its own, 0 = it "
+                 "holds\n"
                  "resolution=%d\nframerate=%d\naspect=%d\nfog=%d\nmouselook=%d\nrenderer=%d\n"
-                 "god=%d\ninvisible=%d\n",
+                 "god=%d\ninvisible=%d\nautocenter=%d\n",
                  settings_.resolutionScale(), settings_.frameRate(), settings_.aspect(),
                  settings_.fogPercent(), settings_.mouseLookPercent(), settings_.renderer(),
-                 settings_.godMode ? 1 : 0, settings_.invisible ? 1 : 0);
+                 settings_.godMode ? 1 : 0, settings_.invisible ? 1 : 0,
+                 settings_.autoCenter ? 1 : 0);
     std::fclose(f);
     return true;
 }
@@ -247,6 +253,10 @@ std::string PcSettingsStore::RowText(int row, int language) const {
         const int shown = gpuUnavailable_ ? kRendererSoftware : settings_.renderer();
         return std::string(labels.renderer) + ": " + RendererValueText(shown, language);
     }
+    if (row == kRowAutoCenter) {
+        return std::string(labels.autoCenter) + ": " +
+               (settings_.autoCenter ? labels.on : labels.off);
+    }
     if (row == kRowGodMode || row == kRowInvisible) {
         const bool on = row == kRowGodMode ? settings_.godMode : settings_.invisible;
         const char* name = row == kRowGodMode ? labels.godMode : labels.invisible;
@@ -265,6 +275,8 @@ void PcSettingsStore::Cycle(int row, int delta) {
     } else if (row == kRowRenderer) {
         settings_.rendererIndex = Wrap(settings_.rendererIndex + delta, kRendererOptionCount);
         gpuUnavailable_ = false;  // asked again: let the game try again
+    } else if (row == kRowAutoCenter) {
+        settings_.autoCenter = !settings_.autoCenter;
     } else if (row == kRowGodMode) {
         settings_.godMode = !settings_.godMode;
     } else if (row == kRowInvisible) {
