@@ -148,12 +148,13 @@ int main(int argc, char** argv) {
               "a change is written at once and reads back (3x, 165, 21:9)");
         {
             std::ofstream f(path);
-            f << "framerate=144\nsomething_new=5\nresolution=13\naspect=1234\n";
+            f << "framerate=144\nsomething_new=5\nresolution=13\naspect=1234\nlookspeed=300\n";
         }
         sk::PcSettingsStore tolerant(path);
         Check(tolerant.Load() && tolerant.settings().frameRate() == 144 &&
                   tolerant.settings().originalResolution() &&
-                  tolerant.settings().aspect() == sk::kAspectAuto,
+                  tolerant.settings().aspect() == sk::kAspectAuto &&
+                  tolerant.settings().lookSpeedPercent() == 300,
               "unknown keys and values that are not an option are ignored");
         sk::PcSettingsStore missing("port/build/m119_no_such_file.cfg");
         Check(!missing.Load() && missing.settings().originalFrameRate(),

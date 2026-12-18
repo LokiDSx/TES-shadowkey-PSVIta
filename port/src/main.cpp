@@ -9466,11 +9466,15 @@ int main(int argc, char** argv) {
                     const int rate = sk_bindings::Mp().active
                                          ? sk_bindings::kPlayerLookRateSession
                                          : sk_bindings::kPlayerLookRate;
+                    // The Look Speed row (the Vita's row 5) scales the
+                    // engine's own up/down rate; yaw is untouched.
+                    const int lookRate =
+                        rate * pcSettings.settings().lookSpeedPercent() / 100;
                     if (input.GetBoundButton(sk::Action::LookUp)) {
-                        gameMotion.lookTarget = -rate;
+                        gameMotion.lookTarget = -lookRate;
                         manualLook = true;
                     } else if (input.GetBoundButton(sk::Action::LookDown)) {
-                        gameMotion.lookTarget = rate;
+                        gameMotion.lookTarget = lookRate;
                         manualLook = true;
                     } else {
                         gameMotion.lookTarget = 0;
@@ -9502,8 +9506,14 @@ int main(int argc, char** argv) {
                         if (mouseDy != 0 && !manualLook) gameMousePitchOwned = true;
                         if (gameMousePitchOwned) {
                             const float before = gameCamera.pitch;
+                            // Same Look Speed row: the mouse's up/down
+                            // half scales with the stick's.
+                            const float pitchStep =
+                                static_cast<float>(mouseDy) * k *
+                                static_cast<float>(pcSettings.settings().lookSpeedPercent()) /
+                                100.0f;
                             gameCamera.pitch = std::clamp(
-                                gameCamera.pitch + static_cast<float>(mouseDy) * k,
+                                gameCamera.pitch + pitchStep,
                                 -sk::kMaxCameraPitch, sk::kMaxCameraPitch);
                             gameMousePitchLastTick = gameCamera.pitch - before;
                             manualLook = true;

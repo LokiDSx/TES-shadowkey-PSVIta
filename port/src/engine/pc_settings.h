@@ -121,6 +121,14 @@ constexpr int kRendererGpuSmooth = 2;
 constexpr int kRenderers[] = {kRendererSoftware, kRendererGpu, kRendererGpuSmooth};
 constexpr int kRendererOptionCount = static_cast<int>(sizeof(kRenderers) / sizeof(kRenderers[0]));
 
+// The vertical look's speed (right stick / LookUp-LookDown, and the
+// mouse's pitch half as well), as a percent of the engine's own look
+// rate (sk_bindings' kPlayerLookRate). 200 by default: the device's
+// stick reads slow at the original rate.
+constexpr int kLookSpeeds[] = {200, 100, 150, 300, 400, 50};
+constexpr int kLookSpeedOptionCount =
+    static_cast<int>(sizeof(kLookSpeeds) / sizeof(kLookSpeeds[0]));
+
 struct PcSettings {
     int resolutionIndex = 0;  // into kResolutionScales; 0 = Original
     int frameRateIndex = 0;   // into kFrameRates; 0 = Original (17 on Vita)
@@ -128,6 +136,7 @@ struct PcSettings {
     int fogIndex = 0;         // into kFogDensities; 0 = Original (M123)
     int mouseLookIndex = 0;   // into kMouseLookSensitivities; 0 = 100% (M125)
     int rendererIndex = 0;    // into kRenderers; 0 = Original, software (M129)
+    int lookSpeedIndex = 0;   // into kLookSpeeds; 0 = 200%
 
     // The port's cheat switches, the Port Settings page's last two rows:
     // off on a clean install, stored in the file like any other row.
@@ -152,6 +161,7 @@ struct PcSettings {
     int renderer() const { return kRenderers[rendererIndex]; }
     bool gpuRenderer() const { return renderer() != kRendererSoftware; }
     bool smoothTextures() const { return renderer() == kRendererGpuSmooth; }
+    int lookSpeedPercent() const { return kLookSpeeds[lookSpeedIndex]; }
     bool originalResolution() const { return resolutionScale() == 1; }
     bool originalFrameRate() const { return frameRate() == kFrameRateOriginal; }
     bool originalAspect() const { return aspect() == kAspectOriginal; }
@@ -230,7 +240,10 @@ public:
         // Auto Center: ON/OFF, like the cheat rows -- whether the camera's
         // pitch eases back to level on its own (main.cpp's pitch decay).
         kRowAutoCenter = 4,
-        kRowRenderer = 5,   // M129
+        // The same slot carries different rows by build: the desktop's
+        // Renderer (M129) and, on the Vita, where there is no Direct3D to
+        // pick, the vertical look's speed.
+        kRowRenderer = 5,
         // The port's cheat switches: ON/OFF rows, no option list.
         kRowGodMode = 6,
         kRowInvisible = 7,

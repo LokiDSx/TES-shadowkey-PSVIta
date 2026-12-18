@@ -24,6 +24,7 @@ struct Labels {
     const char* mouseLook;  // M125
     const char* autoCenter; // the pitch return-to-level switch
     const char* renderer;   // M129
+    const char* lookSpeed;  // the Vita's row-5: the vertical look's rate
     const char* page;       // M133: the Options row and the page title
     const char* godMode;    // the cheat rows
     const char* invisible;
@@ -31,17 +32,17 @@ struct Labels {
 };
 constexpr Labels kLabels[] = {
     {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look",
-     "Auto Center", "Renderer", "Port Settings", "God Mode", "Invisibility", "On"},
+     "Auto Center", "Renderer", "Look Speed", "Port Settings", "God Mode", "Invisibility", "On"},
     {"Resoluci\xf3n", "Fotogramas", "Original", "Ilimitado", "Formato", "No", "Vista rat\xf3n",
-     "Centrado auto", "Render", "Ajustes de PC", "God Mode", "Invisibilidad", "S\xED"},
+     "Centrado auto", "Render", "Velocidad vista", "Ajustes de PC", "God Mode", "Invisibilidad", "S\xED"},
     {"Aufl\xf6sung", "Bildrate", "Original", "Unbegrenzt", "Format", "Aus", "Mausblick",
-     "Autozentrierung", "Renderer", "PC-Einstellungen", "God Mode", "Unsichtbarkeit", "Ein"},
+     "Autozentrierung", "Renderer", "Blickrate", "PC-Einstellungen", "God Mode", "Unsichtbarkeit", "Ein"},
     {"R\xe9solution", "Images/s", "Originale", "Illimit\xe9", "Format", "Non", "Vue souris",
-     "Recentrage auto", "Rendu", "Options PC", "God Mode", "Invisibilit\xE9", "Oui"},
+     "Recentrage auto", "Rendu", "Vitesse vue", "Options PC", "God Mode", "Invisibilit\xE9", "Oui"},
     {"Risoluzione", "Fotogrammi", "Originale", "Illimitati", "Formato", "No", "Visuale mouse",
-     "Recentraggio auto", "Rendering", "Opzioni PC", "God Mode", "Invisibilit\xE0", "S\xEC"},
+     "Recentraggio auto", "Rendering", "Velocit\xe0 visuale", "Opzioni PC", "God Mode", "Invisibilit\xE0", "S\xEC"},
     {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look",
-     "Auto Center", "Renderer", "Port Settings", "God Mode", "Invisibility", "On"},
+     "Auto Center", "Renderer", "Look Speed", "Port Settings", "God Mode", "Invisibility", "On"},
 };
 
 const Labels& LabelsFor(int language) {
@@ -140,6 +141,7 @@ void PcSettingsStore::Set(const PcSettings& settings) {
     settings_.fogIndex = Wrap(settings_.fogIndex, kFogOptionCount);
     settings_.mouseLookIndex = Wrap(settings_.mouseLookIndex, kMouseLookOptionCount);
     settings_.rendererIndex = Wrap(settings_.rendererIndex, kRendererOptionCount);
+    settings_.lookSpeedIndex = Wrap(settings_.lookSpeedIndex, kLookSpeedOptionCount);
 }
 
 bool PcSettingsStore::Load() {
@@ -193,6 +195,10 @@ bool PcSettingsStore::Load() {
             for (int i = 0; i < kRendererOptionCount; ++i) {
                 if (kRenderers[i] == value) settings_.rendererIndex = i;
             }
+        } else if (std::strcmp(key, "lookspeed") == 0) {
+            for (int i = 0; i < kLookSpeedOptionCount; ++i) {
+                if (kLookSpeeds[i] == value) settings_.lookSpeedIndex = i;
+            }
         } else if (std::strcmp(key, "god") == 0) {
             settings_.godMode = value != 0;
         } else if (std::strcmp(key, "invisible") == 0) {
@@ -232,15 +238,17 @@ bool PcSettingsStore::Save() const {
                  "# mouselook: mouse sensitivity in percent, 0 = off (the mouse only attacks)\n"
                  "# renderer: 0 = original (software), 1 = Direct3D 11, 2 = Direct3D 11 with "
                  "smooth textures\n"
+                 "# lookspeed: percent of the engine's own up/down look rate (the Vita row "
+                 "uses this)\n"
                  "# god / invisible: the port's cheat switches, 1 = on\n"
                  "# autocenter: 1 = the camera's pitch eases back to level on its own, 0 = it "
                  "holds\n"
                  "resolution=%d\nframerate=%d\naspect=%d\nfog=%d\nmouselook=%d\nrenderer=%d\n"
-                 "god=%d\ninvisible=%d\nautocenter=%d\n",
+                 "lookspeed=%d\ngod=%d\ninvisible=%d\nautocenter=%d\n",
                  settings_.resolutionScale(), settings_.frameRate(), settings_.aspect(),
                  settings_.fogPercent(), settings_.mouseLookPercent(), settings_.renderer(),
-                 settings_.godMode ? 1 : 0, settings_.invisible ? 1 : 0,
-                 settings_.autoCenter ? 1 : 0);
+                 settings_.lookSpeedPercent(), settings_.godMode ? 1 : 0,
+                 settings_.invisible ? 1 : 0, settings_.autoCenter ? 1 : 0);
     std::fclose(f);
     return true;
 }
@@ -263,10 +271,17 @@ std::string PcSettingsStore::RowText(int row, int language) const {
                MouseLookValueText(settings_.mouseLookPercent(), language);
     }
     if (row == kRowRenderer) {
+#ifdef SK_VITA
+        // No Direct3D to pick on the device: the slot carries the
+        // vertical look's speed instead.
+        return std::string(labels.lookSpeed) + ": " +
+               std::to_string(settings_.lookSpeedPercent()) + "%";
+#else
         // What is drawing, not only what was asked for: without Direct3D 11
         // the choice is kept in the file and the row says Original.
         const int shown = gpuUnavailable_ ? kRendererSoftware : settings_.renderer();
         return std::string(labels.renderer) + ": " + RendererValueText(shown, language);
+#endif
     }
     if (row == kRowAutoCenter) {
         return std::string(labels.autoCenter) + ": " +
@@ -290,8 +305,12 @@ void PcSettingsStore::Cycle(int row, int delta) {
     } else if (row == kRowMouseLook) {
         settings_.mouseLookIndex = Wrap(settings_.mouseLookIndex + delta, kMouseLookOptionCount);
     } else if (row == kRowRenderer) {
+#ifdef SK_VITA
+        settings_.lookSpeedIndex = Wrap(settings_.lookSpeedIndex + delta, kLookSpeedOptionCount);
+#else
         settings_.rendererIndex = Wrap(settings_.rendererIndex + delta, kRendererOptionCount);
         gpuUnavailable_ = false;  // asked again: let the game try again
+#endif
     } else if (row == kRowAutoCenter) {
         settings_.autoCenter = !settings_.autoCenter;
     } else if (row == kRowGodMode) {
