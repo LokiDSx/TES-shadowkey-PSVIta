@@ -3904,10 +3904,10 @@ bool MakeVitaDataRoot() {
 #endif
 
 // Adaptive fog -- opt-in with the empty `adaptive-fog` file in the data
-// root. While the smoothed frame rate sits under kFogFloorFps on two
+// root. While the smoothed frame rate sits under the band's floor on two
 // evaluations in a row, outside the post-load warmup, the effective
-// density walks up the shipped ladder (sk::kFogDensities), and over
-// kFogCeilFps it walks back down to the player's own setting, which
+// density walks up the shipped ladder (sk::kFogDensities), and over its
+// ceiling it walks back down to the player's own setting, which
 // is never written back: the override only lives in
 // zoneRenderer.fogPercent, refreshed every frame. VisibilityTierForFog
 // pulls the visibility march in behind a denser fog's opaque point (see
@@ -3915,15 +3915,29 @@ bool MakeVitaDataRoot() {
 // models. The flag file is read on the Vita only; everywhere else this
 // stays disabled and returns the player's setting untouched.
 namespace {
-// The frame cap is 22 fps (Frame Rate = 22, the Vita build's own choice),
-// so the ceiling has to stay under it: a capped frame reads as 22 with
-// headroom to spare, and at ceiling 24 the fog would never get its density
-// back. 21 is the floor (a zone that cannot hold 21 thickens the fog) and
-// 21.5 the ceiling (a zone that holds the cap gives the density back), so
-// the band between them -- a zone sitting at 21.0..21.5 -- is left alone.
+// The desktop's fixed band, in fps: below the floor the fog thickens,
+// over the ceiling it gives the density back. On the Vita the band
+// follows the frame cap instead -- AdaptiveFogBand below.
 constexpr float kFogFloorFps = 21.0f;     // below this, thicken the fog
 constexpr float kFogCeilFps = 21.5f;      // above this, give the density back
 constexpr long long kFogStepDwellMs = 3000;  // minimum ms between steps
+// The band the smoothed frame rate is judged against for this build's
+// frame cap: a frame under the cap is the floor, a half under it the
+// ceiling. A zone that holds the cap reads over the ceiling and gives
+// its density back; one that cannot hold the cap minus a frame thickens
+// the fog. At the old fixed 22 cap that band was 21..21.5 -- the numbers
+// kFogFloorFps/kFogCeilFps still carry for desktop builds, whose drawing
+// rate is the player's own choice rather than a cap the device holds.
+void AdaptiveFogBand(int frameCap, float& floorFps, float& ceilFps) {
+#ifdef SK_VITA
+    floorFps = static_cast<float>(frameCap) - 1.0f;
+    ceilFps = static_cast<float>(frameCap) - 0.5f;
+#else
+    (void)frameCap;
+    floorFps = kFogFloorFps;
+    ceilFps = kFogCeilFps;
+#endif
+}
 // After a loading or menu gap the first frames stream their zone in and
 // read far below the floor no matter what the zone costs steady-state, so
 // no up-step is taken for this long: a load must not ratchet the density
@@ -3958,9 +3972,13 @@ int NextFogDensity(int current, int playerPercent, bool up) {
 
 // Once per rendered frame: smooth the frame time, then step the density
 // at most every kFogStepDwellMs. Returns the percent to hand the renderer.
-int UpdateAdaptiveFog(int playerPercent) {
+// `frameCap` is this build's frames-per-second cap (main.cpp's
+// LockedFrameRate); the fog band is judged against it, not a fixed rate.
+int UpdateAdaptiveFog(int playerPercent, int frameCap) {
     AdaptiveFog& s = g_adaptiveFog;
     if (!s.enabled) return playerPercent;
+    float floorFps = 0.0f, ceilFps = 0.0f;
+    AdaptiveFogBand(frameCap, floorFps, ceilFps);
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     if (!s.lastFrameMs) {
@@ -3988,7 +4006,7 @@ int UpdateAdaptiveFog(int playerPercent) {
     if (s.emaMs <= 0 || now - s.lastStepMs < kFogStepDwellMs) return s.percent;
     const float fps = 1000.0f / s.emaMs;
     int step = 0;
-    if (fps < kFogFloorFps) {
+    if (fps < floorFps) {
         // One slow evaluation is a hitch (a streaming stall, a menu
         // transition); two in a row is a slow zone, and only that thickens
         // the fog. A hitch inside the warmup counts for neither.
@@ -3998,7 +4016,7 @@ int UpdateAdaptiveFog(int playerPercent) {
         }
     } else {
         s.upStrikes = 0;
-        if (fps > kFogCeilFps) step = NextFogDensity(s.percent, playerPercent, false);
+        if (fps > ceilFps) step = NextFogDensity(s.percent, playerPercent, false);
     }
     if (!step) return s.percent;
     s.percent = step;
@@ -5456,11 +5474,13 @@ int main(int argc, char** argv) {
                                   ? " | worker pool"
                                   : " | single thread (no-gxm-probe-parallel)");
         if (g_adaptiveFog.enabled) {
+            float fogFloor = 0.0f, fogCeil = 0.0f;
+            AdaptiveFogBand(LockedFrameRate(pcSettings.settings().frameRate()), fogFloor,
+                            fogCeil);
             char fogFlag[96];
             std::snprintf(fogFlag, sizeof(fogFlag),
                           " | on | floor %.0f fps | ceiling %.1f fps | warmup %.0f s",
-                          static_cast<double>(kFogFloorFps),
-                          static_cast<double>(kFogCeilFps),
+                          static_cast<double>(fogFloor), static_cast<double>(fogCeil),
                           static_cast<double>(kFogWarmupMs) / 1000.0);
             sk::WriteRenderReport("GXM adaptive fog", 0, 0, fogFlag);
         }
@@ -6123,7 +6143,8 @@ int main(int argc, char** argv) {
             sceneH = 544;
         }
 #endif
-        zoneRenderer.fogPercent = UpdateAdaptiveFog(pc.fogPercent());
+        zoneRenderer.fogPercent =
+            UpdateAdaptiveFog(pc.fogPercent(), LockedFrameRate(pc.frameRate()));
 #ifdef SK_VITA_GXM_COMBINED_RENDER
         zoneRenderer.auditGpuTerrainRange = terrainAuditEnabled && gxmStart >= nextTerrainAudit;
 #ifdef SK_VITA_GXM_GROUND_RANGE
@@ -6670,7 +6691,9 @@ int main(int argc, char** argv) {
             return;
         }
         sk::Backbuffer& scene = beginScene();
-        zoneRenderer.fogPercent = UpdateAdaptiveFog(pcSettings.settings().fogPercent());  // M123
+        zoneRenderer.fogPercent = UpdateAdaptiveFog(  // M123
+            pcSettings.settings().fogPercent(),
+            LockedFrameRate(pcSettings.settings().frameRate()));
 #ifdef SK_VITA
         const auto rendT0 = std::chrono::steady_clock::now();
 #endif
