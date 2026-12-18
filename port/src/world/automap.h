@@ -50,6 +50,27 @@ inline constexpr int kAutomapCenterY = 104;  // 0x68
 // The zone-name caption, drawn before the grid.
 inline constexpr int kAutomapCaptionY = 10;
 
+// A window onto the explored grid: the full map's own numbers first, and
+// the port's corner minimap -- the same 64x64-tile view at one pixel a
+// tile, so 64x64 pixels. The minimap's originY 32 is the first row under
+// the compass frame (global.spr slot 1, 176x31 at (0,0)); main.cpp's
+// RenderMiniMap shifts originX by the layout's right edge so a wide view
+// keeps it in the screen's corner too. `markerShift` halves the player
+// arrow's legs per unit, keeping it in proportion to the smaller grid.
+struct AutomapWindow {
+    int originX;
+    int originY;
+    int radiusTiles;     // the window is 2*radiusTiles tiles across
+    int pixelsPerTile;
+    int markerShift;
+};
+inline constexpr AutomapWindow kAutomapFullWindow = {kAutomapOriginX, kAutomapOriginY,
+                                                     kAutomapRadiusTiles,
+                                                     kAutomapPixelsPerTile, 0};
+inline constexpr int kMiniMapSize = 64;  // tiles across, and pixels (one pixel a tile)
+inline constexpr AutomapWindow kMiniMapWindow = {Backbuffer::kWidth - kMiniMapSize, 32,
+                                                 kAutomapRadiusTiles, 1, 1};
+
 // The full-screen backdrop blitted first, when the slot has a sprite.
 // `engine + 0x44b0`, and the sprite-slot array base is `engine + 0x4460`
 // (docs/RENDER_LOOP.md pinned that down in M54 via slots 205/206), so
@@ -185,11 +206,22 @@ struct AutomapRay {
 // angle is `-0x8000 - heading`; ray 0 runs at that angle with radius
 // `sin >> 5` (so 8 pixels at full scale) and rays 1 and 2 at +/- 45
 // degrees with radius `sin >> 6` (4 pixels) -- a small arrow whose long
-// leg is the facing.
-void BuildAutomapMarker(int headingUnits, AutomapRay out[3]);
+// leg is the facing. `centerX`/`centerY` move the arrow's origin (the
+// full map's centre by default, a minimap's own), and `markerShift`
+// adds to both radius shifts, halving the legs per unit.
+void BuildAutomapMarker(int headingUnits, AutomapRay out[3], int centerX = kAutomapCenterX,
+                        int centerY = kAutomapCenterY, int markerShift = 0);
+
+// Draws one window of the map: the grid, then the marker centred on the
+// player's own tile (origin + radius*pixelsPerTile, which for the full
+// map's window is exactly kAutomapCenterX/kAutomapCenterY).
+void RenderAutomapWindow(Backbuffer& backbuffer, const Zone& zone, const ExploredTiles& explored,
+                         int playerTileX, int playerTileY, int headingUnits,
+                         const AutomapWindow& window);
 
 // Draws the whole overlay: caption band left to the caller, grid, marker.
-// `headingUnits` as above.
+// `headingUnits` as above. The full map's fixed window; the corner
+// minimap goes through RenderAutomapWindow with kMiniMapWindow.
 void RenderAutomap(Backbuffer& backbuffer, const Zone& zone, const ExploredTiles& explored,
                     int playerTileX, int playerTileY, int headingUnits);
 

@@ -110,25 +110,24 @@ int AutomapSine(int index) {
     return static_cast<int>(std::lround(256.0 * std::sin(kTwoPi * i / 2048.0)));
 }
 
-void BuildAutomapMarker(int headingUnits, AutomapRay out[3]) {
+void BuildAutomapMarker(int headingUnits, AutomapRay out[3], int centerX, int centerY,
+                        int markerShift) {
     // `(-0x8000 - heading)` truncated to 16 bits, then `>> 5` to index the
     // 2048-entry table (0x10000 / 32 == 2048).
     int base = static_cast<int16_t>(-0x8000 - (headingUnits & 0xffff));
     auto sinAt = [&](int offset, int shift) {
-        return AutomapSine((base + offset) >> 5) >> shift;
+        return AutomapSine((base + offset) >> 5) >> (shift + markerShift);
     };
     // Long leg: radius `sin >> 5`, at the base angle. The table's
-    // amplitude is 0x100, so this reaches 8 pixels.
-    out[0] = {kAutomapCenterX, kAutomapCenterY, kAutomapCenterX - sinAt(0, 5),
-              kAutomapCenterY - sinAt(0x4000, 5)};
-    // Two short legs at +/- 45 degrees, radius `sin >> 6` (4 pixels). The
-    // engine shares one subexpression between them -- sin(a + 45) is the
-    // first one's X and the second one's Y -- which is what makes their
-    // arithmetic look asymmetric in the decompile.
-    out[1] = {kAutomapCenterX, kAutomapCenterY, kAutomapCenterX - sinAt(0x2000, 6),
-              kAutomapCenterY - sinAt(0x6000, 6)};
-    out[2] = {kAutomapCenterX, kAutomapCenterY, kAutomapCenterX - sinAt(-0x2000, 6),
-              kAutomapCenterY - sinAt(0x2000, 6)};
+    // amplitude is 0x100, so this reaches 8 pixels (4 with the
+    // minimap's markerShift).
+    out[0] = {centerX, centerY, centerX - sinAt(0, 5), centerY - sinAt(0x4000, 5)};
+    // Two short legs at +/- 45 degrees, radius `sin >> 6` (4 pixels).
+    // The engine shares one subexpression between them -- sin(a + 45) is
+    // the first one's X and the second one's Y -- which is what makes
+    // their arithmetic look asymmetric in the decompile.
+    out[1] = {centerX, centerY, centerX - sinAt(0x2000, 6), centerY - sinAt(0x6000, 6)};
+    out[2] = {centerX, centerY, centerX - sinAt(-0x2000, 6), centerY - sinAt(0x2000, 6)};
 }
 
 namespace {
@@ -161,30 +160,43 @@ void DrawAutomapLine(Backbuffer& backbuffer, const AutomapRay& ray, uint16_t col
 
 }  // namespace
 
-void RenderAutomap(Backbuffer& backbuffer, const Zone& zone, const ExploredTiles& explored,
-                    int playerTileX, int playerTileY, int headingUnits) {
-    // World Y counts **down** from `py + 32` while the screen row counts
-    // up, so larger world Y is nearer the top of the map.
-    int row = kAutomapOriginY;
-    for (int ty = playerTileY + kAutomapRadiusTiles; ty > playerTileY - kAutomapRadiusTiles; --ty) {
-        int col = kAutomapOriginX;
-        for (int tx = playerTileX - kAutomapRadiusTiles; tx < playerTileX + kAutomapRadiusTiles;
-             ++tx) {
+void RenderAutomapWindow(Backbuffer& backbuffer, const Zone& zone, const ExploredTiles& explored,
+                         int playerTileX, int playerTileY, int headingUnits,
+                         const AutomapWindow& window) {
+    const int step = window.pixelsPerTile;
+    // World Y counts **down** from `py + radius` while the screen row
+    // counts up, so larger world Y is nearer the top of the map.
+    int row = window.originY;
+    for (int ty = playerTileY + window.radiusTiles;
+         ty > playerTileY - window.radiusTiles; --ty) {
+        int col = window.originX;
+        for (int tx = playerTileX - window.radiusTiles;
+             tx < playerTileX + window.radiusTiles; ++tx) {
             uint16_t color = Rgb444(AutomapColorRgb444(ClassifyAutomapTile(zone, explored, tx, ty)));
-            backbuffer.SetPixel(col, row, color);
-            backbuffer.SetPixel(col + 1, row, color);
-            backbuffer.SetPixel(col, row + 1, color);
-            backbuffer.SetPixel(col + 1, row + 1, color);
-            col += kAutomapPixelsPerTile;
+            for (int dy = 0; dy < step; ++dy) {
+                for (int dx = 0; dx < step; ++dx) backbuffer.SetPixel(col + dx, row + dy, color);
+            }
+            col += step;
         }
-        row += kAutomapPixelsPerTile;
+        row += step;
     }
 
+    // The player's own tile lands at the window's centre -- for the full
+    // map's numbers this is exactly (88, 104), the engine's own marker
+    // origin.
+    const int centerX = window.originX + window.radiusTiles * step;
+    const int centerY = window.originY + window.radiusTiles * step;
     AutomapRay marker[3];
-    BuildAutomapMarker(headingUnits, marker);
+    BuildAutomapMarker(headingUnits, marker, centerX, centerY, window.markerShift);
     for (const AutomapRay& ray : marker) {
         DrawAutomapLine(backbuffer, ray, Rgb444(kAutomapMarkerRgb444));
     }
+}
+
+void RenderAutomap(Backbuffer& backbuffer, const Zone& zone, const ExploredTiles& explored,
+                    int playerTileX, int playerTileY, int headingUnits) {
+    RenderAutomapWindow(backbuffer, zone, explored, playerTileX, playerTileY, headingUnits,
+                        kAutomapFullWindow);
 }
 
 }  // namespace sk

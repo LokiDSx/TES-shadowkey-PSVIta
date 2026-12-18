@@ -3494,6 +3494,34 @@ void RenderAutomapOverlay(sk::Backbuffer& backbuffer, const sk::Zone& zone,
                        headingUnits);
 }
 
+// The port's corner minimap -- the same explored grid as the full map at
+// one pixel a tile (sk::kMiniMapWindow), shifted to the layout's right
+// edge so a wide view keeps it in the screen's corner rather than the
+// centre column's. It is on whenever the full map is off; unexplored
+// tiles read as the flat "unknown" colour, so it starts as one dark
+// square and fills in as the player walks. The screen edge bounds it on
+// the right and the compass frame above in a native view, so only the
+// two open sides get a black line.
+void RenderMiniMap(sk::Backbuffer& backbuffer, const sk::Zone& zone,
+                   const sk::ExploredTiles& explored, const sk::Camera& camera,
+                   const sk::ViewLayout& layout) {
+    sk::AutomapWindow window = sk::kMiniMapWindow;
+    window.originX += layout.rightX();
+    const int x0 = window.originX;
+    const int y0 = window.originY;
+    const int x1 = x0 + sk::kMiniMapSize;
+    const int y1 = y0 + sk::kMiniMapSize;
+    constexpr uint16_t kEdge = 0;  // black in the backbuffer's RGB565
+    for (int x = x0 - 1; x < x1; ++x) {
+        backbuffer.SetPixel(x, y0 - 1, kEdge);
+        backbuffer.SetPixel(x, y1, kEdge);
+    }
+    for (int y = y0; y < y1; ++y) backbuffer.SetPixel(x0 - 1, y, kEdge);
+    sk::RenderAutomapWindow(backbuffer, zone, explored, static_cast<int>(camera.x) >> 8,
+                            static_cast<int>(camera.y) >> 8, CameraHeadingUnits(camera.yaw),
+                            window);
+}
+
 // M86: `global.spr` slot 218 -- 176x208, 838 opaque pixels of RGB444
 // 0x0d12, one bright red diagonal stroke across the view -- and the ramp
 // row `FUN_1006a894` redraws the vitals frame through while it is up.
@@ -6076,6 +6104,12 @@ int main(int argc, char** argv) {
             sk::BitmapFont::DrawString(nativeColumn, 4, 34, mpNotice, MenuColor444(0xfff));
         }
         if (column) sk::CopyColumnIn(nativeColumn, layer, sceneLayout.centreX());
+        // The port's corner minimap: on whenever the full map is off.
+        // Last, after the column put-back, so a wide layout's copy cannot
+        // paint over it; drawn into the layer at the layout's right edge.
+        if (!gameMapOpen && gameZone) {
+            RenderMiniMap(layer, *gameZone, gameExplored, camera, sceneLayout);
+        }
     };
     // M129: the gameplay frame on the graphics card. Returns false when the
     // card could not draw or present it, and the caller draws in software.
