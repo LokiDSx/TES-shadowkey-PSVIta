@@ -7,7 +7,7 @@ playable PC port built from what it found. This repository carries the
 
 > **Version 1.0.0 — complete.** The whole game is playable from the opening
 > in Azra to the end of the Crypt of Hearts, on its original data and its
-> original rules, with the PC extras below. More is possible and may come
+> original rules, with the port's extras below. More is possible and may come
 > later, but this is a finished release.
 
 ## Authors
@@ -27,39 +27,42 @@ playable PC port built from what it found. This repository carries the
 Grab `shadowkey-gxm.vpk` from [Releases](../../releases) and install it on a
 jailbroken Vita with VitaShell. It does not include the game, and cannot —
 the game is Bethesda's and the font it draws with is Nokia's. Both are
-yours to supply: copy the N-Gage install's `system/apps/6r51` directory to
+yours to supply.
 
-    ux0:data/shadowkey/game/        (English)
-    ux0:data/shadowkey/game-rus/    (Russian — the same copy with the
-                                     Russian overlay's six files on top)
+#### Putting the game data on the card
 
-and put `Ceurope.gdr` in `ux0:data/shadowkey/fonts/` (without it the game
-still runs, on placeholder glyphs). `ux0:data/shadowkey/language.txt`
-holding `eng` or `rus` picks the tree at boot. Saves, `dragonstar.set` and
-`pc_settings.cfg` are written beside them.
+With the memory card mounted (VitaShell: open any folder and press
+**Select** for USB, or use its FTP mode), build this tree on `ux0:`:
 
-The Vita build locks its frames at 22 in code — a cap the device holds
-steadily, just under the original 25 fps pacing — and **Port Settings**
-carries two extra ON/OFF rows, **God Mode** and **Invisibility** (below).
+    ux0:data/shadowkey/
+      game/        the CONTENTS of the N-Gage install's system/apps/6r51
+                   -- StringTable.eng, 6r51.app, the .s scripts, the zones
+                   and the rest, sitting directly in game/: copy the 6r51
+                   folder and rename it, or open it and copy what is
+                   inside
+      game-rus/    optional, Russian: a copy of game/ with the Russian
+                   overlay's files from System/Apps/6R51 written over it
+      fonts/       Ceurope.gdr -- without it the game still runs, on
+                   placeholder glyphs
 
-### PC
+`ux0:data/shadowkey/language.txt` holding `eng` or `rus` picks the tree at
+boot; **Options → Select Language** writes it, so nothing needs editing by
+hand. Saves, `dragonstar.set`, `pc_settings.cfg` and the log land beside
+them, and `ux0:data/shadowkey/` itself is created on the first launch.
 
-Grab the latest zip from [samioan's releases](https://github.com/samioan/shadowkey-remastered/releases),
-unzip it anywhere, and run **Shadowkey.exe**. It will ask for your own copy
-of the N-Gage game files; point it at the folder you extracted them to and
-press Play.
+Without the data the game says where it looked: the log line
+`shadowkey-port: no game data found` prints the path it wanted.
 
-It does not include the game, and cannot — the game is Bethesda's and the
-font it draws with is Nokia's. Both are yours to supply. There is no
-installer and no Visual C++ redistributable to chase: everything stays in
-the folder you unzipped, and uninstalling is deleting it. The launcher
-updates itself from the releases above, and asks first.
+The Vita build caps its frames at **17** by default — the **Frame Rate**
+row's other choice is **20** — rates the device holds steadily under the
+original 25 fps pacing. Every row the page offers is listed under **Port
+Settings** below.
 
 ### Controls
 
-**PS Vita** — left stick walks and sidesteps, right stick turns and looks;
-the buttons are the game's own actions, so they follow whatever you set in
-**Options → Customize Controls**:
+**PS Vita controls** — left stick walks and sidesteps, right stick turns
+and looks; the buttons are the game's own actions, so they follow whatever
+you set in **Options → Customize Controls**:
 
 | | |
 |---|---|
@@ -74,58 +77,28 @@ the buttons are the game's own actions, so they follow whatever you set in
 | L / R | attack with the left / right hand |
 | Select | map |
 
-On the PC keyboard — the N-Gage's own scheme mapped onto a keyboard — the
-original had a D-pad and a numeric keypad, so W/A/S/D is the D-pad and the
-rest stand in for the number keys. All of it is rebindable in
-**Options → Customize Controls**.
+**Port Settings** — the page in **Options**, reached from both the main
+menu and the in-game menu, in the order it lists them:
 
-| | |
-|---|---|
-| `W` / `S` | walk forward / backward |
-| `A` / `D` | turn left / right |
-| `←` / `→` | sidestep |
-| `↑` / `↓` | look up / down |
-| `Space` | jump |
-| `E` | use — doors, people, chests, pickups |
-| Mouse | turn and look around (**Options → Mouse Look**); while it is on, `A` / `D` sidestep instead of turning |
-| Left mouse | attack with your right hand |
-| `Q` | attack with your left hand |
-| `G` / `C` | cycle what is in your right / left hand |
-| `Tab` | character manager — inventory, spells, stats |
-| `M` | map |
-| `Enter` | confirm |
-| `Esc` | back / cancel; during play, opens the menu (Save Game is there) |
-| `F11` / `Alt+Enter` | fullscreen on / off |
-
-The game starts in borderless fullscreen; the launcher's display row picks
-that or a window (2×, 3× or 4×).
-
-**Controller** (any XInput pad — Xbox-style, or others through Steam Input):
-left stick walks and sidesteps, right stick turns and looks, the d-pad is
-the N-Gage d-pad; A uses (confirms in menus), B / Start open the menu (back
-in menus), Y jumps, RT / LT attack with the right / left hand, RB / LB cycle
-the hands, X is the character manager, Back is the map. The buttons follow
-whatever you set in Customize Controls.
-
-**Display settings** — the **Port Settings** page in **Options**, reached
-from both the main menu and the in-game menu. The value rows default to
-*Original*, which is the game exactly as the N-Gage drew it, and the two
-cheat rows to *Off*:
-
-- **Resolution** — the 3D view drawn at 2× to 6× the original 176×208, or
-  *Auto* to match the window. The HUD, menus and sprites keep their original
-  pixels.
+- **Resolution** — the 3D view drawn at 1× (the original 176×208) up to
+  6×, or *Auto* to fill the screen. The HUD, menus and sprites keep their
+  original pixels.
 - **Aspect Ratio** — widescreen: 4:3, 16:10, 16:9, 21:9, or *Auto* to fill
   the screen. The view widens at the same height, so nothing is stretched —
   you simply see more to each side. The compass banner stays centred, the
   vitals move to the left edge and a weapon to the right; menus keep their
   original shape.
-- **Mouse Look** — mouse sensitivity, 50% to 300%, or *Off*. On at 100% by
-  default: the mouse turns and tilts the view during play, with the pointer
-  hidden and held in the window until a menu, the map or a conversation
-  opens.
-- **Renderer** — the original software rasterizer, *Direct3D*, or
-  *D3D Smooth* (filtered textures) for high resolutions on the graphics card.
+- **Frame Rate** — how often the 3D view is drawn: **17** (the default,
+  a rate the device holds steadily) or **20** for a smoother view. The
+  simulation always ticks at the game's own 25 Hz, so this is pacing only
+  and never changes how the game plays.
+- **Minimap** — ON/OFF: the port's corner map at the screen's left edge,
+  On by default; Off leaves the full map at **Select** as the only one.
+- **Auto Center** — ON/OFF: the camera's pitch eases back to level on its
+  own; Off, it holds the angle you left it at. Off on a clean install.
+- **Look Speed** — the vertical look's rate as a percent of the engine's
+  own: 50% to 400%, **200%** by default — the device's stick reads slow
+  at the original rate.
 - **God Mode** — ON/OFF: no damage reaches the player — a creature's swing,
   an arrow, a trap, a fall, lava, a poison and the scripts' own damage all
   stop at one gate, while healing still gets through.
@@ -133,11 +106,9 @@ cheat rows to *Off*:
   existing chase is dropped at once, and no creature acquires you or fires
   its OnDetect line. The world draws exactly as it always did.
 
-**Frame Rate** and **Fog** are no longer rows on this page: both values
-still live in `pc_settings.cfg` and still apply — the Vita build locks its
-frames at 22 in code regardless of the stored rate, and the stored fog is
-the floor the Vita's adaptive fog steps from — but nothing on screen edits
-them.
+**Fog** is no longer a row on this page: its value still lives in
+`pc_settings.cfg` and still applies — it is the floor the Vita's
+adaptive fog steps from — but nothing on screen edits it.
 
 **Multiplayer** — the N-Gage's two-player Bluetooth co-op, carried over a
 local network: one player hosts, the other finds the game or types its
