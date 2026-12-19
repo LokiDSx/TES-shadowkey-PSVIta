@@ -223,6 +223,21 @@ int main(int argc, char** argv) {
             std::remove(path.c_str());
         }
 
+        // The corner minimap's switch: On on a first run, and the file
+        // keeps it like any other row (the Vita's row 3 is where it is
+        // shown; desktop builds only reach it through the file).
+        {
+            sk::PcSettingsStore mm(path);
+            Check(mm.settings().minimap, "the corner minimap defaults to On");
+            sk::PcSettings off = mm.settings();
+            off.minimap = false;
+            mm.Set(off);
+            mm.Save();
+            sk::PcSettingsStore back(path);
+            Check(back.Load() && !back.settings().minimap, "off is written and reads back");
+            std::remove(path.c_str());
+        }
+
         // M126: with mouse look on, the turn keys sidestep -- through the
         // binding table, and only then.
         {

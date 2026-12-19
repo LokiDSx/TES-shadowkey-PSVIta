@@ -331,13 +331,14 @@ int main(int argc, char** argv) {
     // ---- 5. the corner minimap's window ----
     {
         // The minimap is the full map's window squeezed to one pixel a
-        // tile: 64x64 pixels from (112, 32), the first row under the
-        // compass frame (global.spr slot 1, 176x31 at (0,0)).
-        Check(sk::kMiniMapWindow.originX == sk::Backbuffer::kWidth - sk::kMiniMapSize &&
+        // tile: 56x56 pixels from (0, 32) -- flush with the screen's
+        // left edge -- the first row under the compass frame
+        // (global.spr slot 1, 176x31 at (0,0)).
+        Check(sk::kMiniMapWindow.originX == 0 &&
                   sk::kMiniMapWindow.originY == 32 &&
                   sk::kMiniMapWindow.pixelsPerTile == 1 &&
                   sk::kMiniMapWindow.radiusTiles * 2 == sk::kMiniMapSize,
-              "the minimap window is 64x64 tiles at one pixel, from (112, 32)");
+              "the minimap window is 56x56 tiles at one pixel, from (0, 32)");
         const sk::AutomapWindow& full = sk::kAutomapFullWindow;
         Check(full.originX == sk::kAutomapOriginX && full.originY == sk::kAutomapOriginY &&
                   full.radiusTiles == sk::kAutomapRadiusTiles &&
@@ -348,14 +349,14 @@ int main(int argc, char** argv) {
               "...so its centre is still the engine's marker origin (88, 104)");
 
         // The minimap's arrow is centred on its own window's centre
-        // (112 + 32, 32 + 32) and halved by markerShift 1.
+        // (0 + 28, 32 + 28) and halved by markerShift 1.
         sk::AutomapRay rays[3];
-        sk::BuildAutomapMarker(0, rays, 144, 64, 1);
+        sk::BuildAutomapMarker(0, rays, 28, 60, 1);
         bool atCentre = true;
         for (const sk::AutomapRay& r : rays) {
-            if (r.x0 != 144 || r.y0 != 64) atCentre = false;
+            if (r.x0 != 28 || r.y0 != 60) atCentre = false;
         }
-        Check(atCentre, "the minimap's marker rays start at its own centre (144, 64)");
+        Check(atCentre, "the minimap's marker rays start at its own centre (28, 60)");
         auto len = [](const sk::AutomapRay& r) {
             int dx = r.x1 - r.x0, dy = r.y1 - r.y0;
             return static_cast<int>(std::lround(std::sqrt(double(dx * dx + dy * dy))));
@@ -363,12 +364,12 @@ int main(int argc, char** argv) {
         Check(len(rays[0]) == 4, "markerShift 1 halves the long leg: 4 pixels, not 8");
         bool near = true;
         for (const sk::AutomapRay& r : rays) {
-            const int dx = r.x1 - 144, dy = r.y1 - 64;
+            const int dx = r.x1 - 28, dy = r.y1 - 60;
             if (dx > 4 || dx < -4 || dy > 4 || dy < -4) near = false;
         }
         Check(near, "...and every leg stays within 4 pixels of the centre");
 
-        // Drawn: it paints exactly its 64x64 pixels and nothing else.
+        // Drawn: it paints exactly its 56x56 pixels and nothing else.
         sk::ExploredTiles blank;
         blank.Reset(zone.width(), zone.height());
         sk::Backbuffer bb;
@@ -387,7 +388,7 @@ int main(int argc, char** argv) {
                 if (!inside && px16 != 0) outsideClean = false;
             }
         }
-        Check(insidePainted, "the minimap paints every pixel of its 64x64 area");
+        Check(insidePainted, "the minimap paints every pixel of its 56x56 area");
         Check(outsideClean, "...and touches nothing outside it");
 
         // Unexplored everywhere means one ground colour plus the arrow.
@@ -409,7 +410,7 @@ int main(int argc, char** argv) {
               "an unexplored minimap is exactly two colours: the ground and the arrow");
 
         // One revealed tile away from the centre is one pixel here, and
-        // the marker (within 4 pixels of (144, 64)) never reaches it.
+        // the marker (within 4 pixels of (28, 60)) never reaches it.
         sk::ExploredTiles one;
         one.Reset(zone.width(), zone.height());
         one.Mark(px + 10, py);

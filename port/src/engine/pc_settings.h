@@ -149,6 +149,10 @@ struct PcSettings {
     // original behaviour stays one step away.
     bool autoCenter = false;
 
+    // The port's corner minimap (main.cpp's RenderMiniMap): on on a clean
+    // install, off hides it and the full map at Select is all there is.
+    bool minimap = true;
+
     int resolutionScale() const { return kResolutionScales[resolutionIndex]; }
     int frameRate() const { return kFrameRates[frameRateIndex]; }
     int aspect() const { return kAspectRatios[aspectIndex]; }
@@ -236,7 +240,11 @@ public:
         // from there (main.cpp's UpdateAdaptiveFog). Nothing on screen
         // changes it.
         kRowFrameRate = 2,  // back: the Vita row offers 17 and 20
-        kRowMouseLook = 3,  // M125
+        // Mouse Look (M125) is the desktop's: the device has no mouse to
+        // aim with, so on the Vita this same slot carries the port's
+        // minimap switch instead -- the slot-sharing kRowRenderer does
+        // below, and RowText/Cycle branch the same way.
+        kRowMouseLook = 3,
         // Auto Center: ON/OFF, like the cheat rows -- whether the camera's
         // pitch eases back to level on its own (main.cpp's pitch decay).
         kRowAutoCenter = 4,

@@ -51,12 +51,13 @@ inline constexpr int kAutomapCenterY = 104;  // 0x68
 inline constexpr int kAutomapCaptionY = 10;
 
 // A window onto the explored grid: the full map's own numbers first, and
-// the port's corner minimap -- the same 64x64-tile view at one pixel a
-// tile, so 64x64 pixels. The minimap's originY 32 is the first row under
-// the compass frame (global.spr slot 1, 176x31 at (0,0)); main.cpp's
-// RenderMiniMap shifts originX by the layout's right edge so a wide view
-// keeps it in the screen's corner too. `markerShift` halves the player
-// arrow's legs per unit, keeping it in proportion to the smaller grid.
+// the port's corner minimap -- the same 56x56-tile view at one pixel a
+// tile, so 56x56 pixels. The minimap's originX 0 puts it flush with the
+// screen's left edge, and originY 32 is the first row under the compass
+// frame (global.spr slot 1, 176x31 at (0,0)); the layer's left edge is
+// the screen's at any view width, so a wide layout keeps it in the
+// screen's corner too. `markerShift` halves the player arrow's legs per
+// unit, keeping it in proportion to the smaller grid.
 struct AutomapWindow {
     int originX;
     int originY;
@@ -67,9 +68,8 @@ struct AutomapWindow {
 inline constexpr AutomapWindow kAutomapFullWindow = {kAutomapOriginX, kAutomapOriginY,
                                                      kAutomapRadiusTiles,
                                                      kAutomapPixelsPerTile, 0};
-inline constexpr int kMiniMapSize = 64;  // tiles across, and pixels (one pixel a tile)
-inline constexpr AutomapWindow kMiniMapWindow = {Backbuffer::kWidth - kMiniMapSize, 32,
-                                                 kAutomapRadiusTiles, 1, 1};
+inline constexpr int kMiniMapSize = 56;  // tiles across, and pixels (one pixel a tile)
+inline constexpr AutomapWindow kMiniMapWindow = {0, 32, kMiniMapSize / 2, 1, 1};
 
 // The full-screen backdrop blitted first, when the slot has a sprite.
 // `engine + 0x44b0`, and the sprite-slot array base is `engine + 0x4460`

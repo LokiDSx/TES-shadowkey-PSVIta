@@ -22,6 +22,7 @@ struct Labels {
     const char* aspect;  // M120
     const char* off;     // M125
     const char* mouseLook;  // M125
+    const char* minimap;    // the Vita's row-3 switch: the corner minimap
     const char* autoCenter; // the pitch return-to-level switch
     const char* renderer;   // M129
     const char* lookSpeed;  // the Vita's row-5: the vertical look's rate
@@ -32,17 +33,23 @@ struct Labels {
 };
 constexpr Labels kLabels[] = {
     {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look",
-     "Auto Center", "Renderer", "Look Speed", "Port Settings", "God Mode", "Invisibility", "On"},
+     "Minimap", "Auto Center", "Renderer", "Look Speed", "Port Settings", "God Mode",
+     "Invisibility", "On"},
     {"Resoluci\xf3n", "Fotogramas", "Original", "Ilimitado", "Formato", "No", "Vista rat\xf3n",
-     "Centrado auto", "Render", "Velocidad vista", "Ajustes de PC", "God Mode", "Invisibilidad", "S\xED"},
+     "Minimapa", "Centrado auto", "Render", "Velocidad vista", "Ajustes de PC", "God Mode",
+     "Invisibilidad", "S\xED"},
     {"Aufl\xf6sung", "Bildrate", "Original", "Unbegrenzt", "Format", "Aus", "Mausblick",
-     "Autozentrierung", "Renderer", "Blickrate", "PC-Einstellungen", "God Mode", "Unsichtbarkeit", "Ein"},
+     "Minikarte", "Autozentrierung", "Renderer", "Blickrate", "PC-Einstellungen", "God Mode",
+     "Unsichtbarkeit", "Ein"},
     {"R\xe9solution", "Images/s", "Originale", "Illimit\xe9", "Format", "Non", "Vue souris",
-     "Recentrage auto", "Rendu", "Vitesse vue", "Options PC", "God Mode", "Invisibilit\xE9", "Oui"},
+     "Minicarte", "Recentrage auto", "Rendu", "Vitesse vue", "Options PC", "God Mode",
+     "Invisibilit\xE9", "Oui"},
     {"Risoluzione", "Fotogrammi", "Originale", "Illimitati", "Formato", "No", "Visuale mouse",
-     "Recentraggio auto", "Rendering", "Velocit\xe0 visuale", "Opzioni PC", "God Mode", "Invisibilit\xE0", "S\xEC"},
+     "Minimappa", "Recentraggio auto", "Rendering", "Velocit\xe0 visuale", "Opzioni PC",
+     "God Mode", "Invisibilit\xE0", "S\xEC"},
     {"Resolution", "Frame Rate", "Original", "Unlimited", "Aspect Ratio", "Off", "Mouse Look",
-     "Auto Center", "Renderer", "Look Speed", "Port Settings", "God Mode", "Invisibility", "On"},
+     "Minimap", "Auto Center", "Renderer", "Look Speed", "Port Settings", "God Mode",
+     "Invisibility", "On"},
 };
 
 const Labels& LabelsFor(int language) {
@@ -205,6 +212,8 @@ bool PcSettingsStore::Load() {
             settings_.invisible = value != 0;
         } else if (std::strcmp(key, "autocenter") == 0) {
             settings_.autoCenter = value != 0;
+        } else if (std::strcmp(key, "minimap") == 0) {
+            settings_.minimap = value != 0;
         }
     }
     std::fclose(f);
@@ -243,12 +252,14 @@ bool PcSettingsStore::Save() const {
                  "# god / invisible: the port's cheat switches, 1 = on\n"
                  "# autocenter: 1 = the camera's pitch eases back to level on its own, 0 = it "
                  "holds\n"
+                 "# minimap: 1 = the port's corner minimap shows, 0 = off (the Vita's row 3)\n"
                  "resolution=%d\nframerate=%d\naspect=%d\nfog=%d\nmouselook=%d\nrenderer=%d\n"
-                 "lookspeed=%d\ngod=%d\ninvisible=%d\nautocenter=%d\n",
+                 "lookspeed=%d\ngod=%d\ninvisible=%d\nautocenter=%d\nminimap=%d\n",
                  settings_.resolutionScale(), settings_.frameRate(), settings_.aspect(),
                  settings_.fogPercent(), settings_.mouseLookPercent(), settings_.renderer(),
                  settings_.lookSpeedPercent(), settings_.godMode ? 1 : 0,
-                 settings_.invisible ? 1 : 0, settings_.autoCenter ? 1 : 0);
+                 settings_.invisible ? 1 : 0, settings_.autoCenter ? 1 : 0,
+                 settings_.minimap ? 1 : 0);
     std::fclose(f);
     return true;
 }
@@ -267,8 +278,14 @@ std::string PcSettingsStore::RowText(int row, int language) const {
         return std::string(labels.aspect) + ": " + AspectValueText(settings_.aspect(), language);
     }
     if (row == kRowMouseLook) {
+#ifdef SK_VITA
+        // The device has no mouse: the slot carries the minimap switch.
+        return std::string(labels.minimap) + ": " +
+               (settings_.minimap ? labels.on : labels.off);
+#else
         return std::string(labels.mouseLook) + ": " +
                MouseLookValueText(settings_.mouseLookPercent(), language);
+#endif
     }
     if (row == kRowRenderer) {
 #ifdef SK_VITA
@@ -303,7 +320,11 @@ void PcSettingsStore::Cycle(int row, int delta) {
     } else if (row == kRowAspect) {
         settings_.aspectIndex = Wrap(settings_.aspectIndex + delta, kAspectOptionCount);
     } else if (row == kRowMouseLook) {
+#ifdef SK_VITA
+        settings_.minimap = !settings_.minimap;
+#else
         settings_.mouseLookIndex = Wrap(settings_.mouseLookIndex + delta, kMouseLookOptionCount);
+#endif
     } else if (row == kRowRenderer) {
 #ifdef SK_VITA
         settings_.lookSpeedIndex = Wrap(settings_.lookSpeedIndex + delta, kLookSpeedOptionCount);
