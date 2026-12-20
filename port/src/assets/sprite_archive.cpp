@@ -59,8 +59,8 @@ bool SpriteArchive::Load(const std::string& scriptRoot) {
     data_ = std::move(file);
     cache_.clear();
     cache_.resize(kSlotCount);
-    std::printf("SpriteArchive: loaded global.spr, %d slots, %zu bytes\n", kSlotCount,
-                data_.size());
+    std::printf("SpriteArchive: loaded global.spr, %d slots, %lu bytes\n", kSlotCount,
+                static_cast<unsigned long>(data_.size()));
     return true;
 }
 

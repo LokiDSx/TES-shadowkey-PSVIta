@@ -42,13 +42,7 @@ constexpr int kFrameRateOriginal = 25;
 constexpr int kFrameRateVSync = -1;
 constexpr int kFrameRateUnlimited = 0;
 #ifdef SK_VITA
-// The Vita build's own pair: 17 by default -- a rate the device holds
-// every frame, below the original 25 -- and 20 for a smoother view. The
-// simulation runs on its own 40ms tick either way, so this is pacing
-// only; LockedFrameRate maps any other stored value onto the default.
-constexpr int kFrameRateVitaDefault = 17;
-constexpr int kFrameRateVitaMax = 20;
-constexpr int kFrameRates[] = {kFrameRateVitaDefault, kFrameRateVitaMax};
+constexpr int kFrameRates[] = {kFrameRateOriginal};
 #else
 constexpr int kFrameRates[] = {kFrameRateOriginal, 22,        kFrameRateVSync,
                                30,                 60,        75,
@@ -131,7 +125,7 @@ constexpr int kLookSpeedOptionCount =
 
 struct PcSettings {
     int resolutionIndex = 0;  // into kResolutionScales; 0 = Original
-    int frameRateIndex = 0;   // into kFrameRates; 0 = Original (17 on Vita)
+    int frameRateIndex = 0;   // into kFrameRates; 0 = Original (25 FPS)
     int aspectIndex = 1;      // into kAspectRatios; 1 = Auto (a clean install fills the screen)
     int fogIndex = 0;         // into kFogDensities; 0 = Original (M123)
     int mouseLookIndex = 0;   // into kMouseLookSensitivities; 0 = 100% (M125)
@@ -239,23 +233,25 @@ public:
         // the player's own floor, and the port's adaptive fog steps it
         // from there (main.cpp's UpdateAdaptiveFog). Nothing on screen
         // changes it.
-        kRowFrameRate = 2,  // back: the Vita row offers 17 and 20
+#ifndef SK_VITA
+        kRowFrameRate,
+#endif
         // Mouse Look (M125) is the desktop's: the device has no mouse to
         // aim with, so on the Vita this same slot carries the port's
         // minimap switch instead -- the slot-sharing kRowRenderer does
         // below, and RowText/Cycle branch the same way.
-        kRowMouseLook = 3,
+        kRowMouseLook,
         // Auto Center: ON/OFF, like the cheat rows -- whether the camera's
         // pitch eases back to level on its own (main.cpp's pitch decay).
-        kRowAutoCenter = 4,
+        kRowAutoCenter,
         // The same slot carries different rows by build: the desktop's
         // Renderer (M129) and, on the Vita, where there is no Direct3D to
         // pick, the vertical look's speed.
-        kRowRenderer = 5,
+        kRowRenderer,
         // The port's cheat switches: ON/OFF rows, no option list.
-        kRowGodMode = 6,
-        kRowInvisible = 7,
-        kRowCount = 8
+        kRowGodMode,
+        kRowInvisible,
+        kRowCount
     };
     int RowCount() const override { return kRowCount; }
     bool godMode() const override { return settings_.godMode; }

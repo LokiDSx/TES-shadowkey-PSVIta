@@ -79,17 +79,17 @@ public:
     // after Reset) the frame is simply this one.
     void Push(const Camera& camera, const std::vector<PlacedEntity>& entities,
               const std::vector<SpriteBillboard>& billboards) {
-        if (has_) {
-            prevCamera_ = camera_;
-            prevEntities_.swap(entities_);
-            prevBillboards_.swap(billboards_);
-            hasPrev_ = true;
-        }
-        camera_ = camera;
+        Advance(camera);
         entities_ = entities;
         billboards_ = billboards;
-        has_ = true;
-        IndexPrevious();
+    }
+
+    // Take the tick's lists and return spare buffers to its producer.
+    void PushSwapping(const Camera& camera, std::vector<PlacedEntity>& entities,
+                      std::vector<SpriteBillboard>& billboards) {
+        Advance(camera);
+        entities_.swap(entities);
+        billboards_.swap(billboards);
     }
 
     // Forget the history: the next Push starts fresh. For a level load, a
@@ -140,6 +140,18 @@ public:
     }
 
 private:
+    void Advance(const Camera& camera) {
+        if (has_) {
+            prevCamera_ = camera_;
+            prevEntities_.swap(entities_);
+            prevBillboards_.swap(billboards_);
+            hasPrev_ = true;
+        }
+        camera_ = camera;
+        has_ = true;
+        IndexPrevious();
+    }
+
     void IndexPrevious() {
         prevEntityIndex_.clear();
         prevBillboardIndex_.clear();

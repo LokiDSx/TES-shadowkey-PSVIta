@@ -61,7 +61,7 @@ $skip = @('Shadowkey', 'shadowkey_port', 'render_at_smoke', 'scratch_check_rat')
 # skips its own dump- and font-dependent checks when those are absent.
 $noDataTests = @('aspect_viewport_smoke', 'save_archive_smoke',
                  'debug_suite_smoke', 'launcher_smoke',
-                 'boot_sequence_smoke')
+                 'boot_sequence_smoke', 'vita_frame_rate_smoke')
 
 if (-not (Test-Path $BuildDir)) {
     Write-Error "$BuildDir does not exist -- run port/build.bat first."

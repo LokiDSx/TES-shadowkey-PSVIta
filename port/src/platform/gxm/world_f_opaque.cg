@@ -4,8 +4,7 @@
 
 // Models with a complete skin containing no chroma-key texels.
 // modelSize tiles the skin and flash is the hit-flash row (-1 when off);
-// both are per-draw uniforms now, so the stream carries no material or
-// shade floats this program would read.
+// both are per-draw uniforms. The stream carries the encoded fog level.
 float4 main(float3 uvw : TEXCOORD0, float2 shading : TEXCOORD2,
             uniform sampler2D art : TEXUNIT0, uniform sampler2D palette : TEXUNIT1,
             uniform sampler2D fog : TEXUNIT2,

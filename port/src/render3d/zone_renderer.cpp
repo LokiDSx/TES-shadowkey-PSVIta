@@ -3,9 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <map>
 #include <memory>
 #include <cmath>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "render3d/band_pool.h"
@@ -130,6 +132,15 @@ void HitFlash::Tick(int deltaUnits) {
 }
 
 namespace {
+
+// Smooth appearance state for placed models: each placement's fade toward
+// drawable (1) or gone (0). Updated once per GPU frame on the serial head.
+std::vector<float> g_entityFade;
+using EntityFadeKey = std::tuple<uint64_t, int, int>;
+std::vector<EntityFadeKey> g_entityFadeKeys;
+unsigned long long g_entityFadeZoneSerial = 0;
+RenderClock::time_point g_entityFadeLast{};
+bool g_entityFadeStarted = false;
 
 struct Vec3 {
     float x = 0, y = 0, z = 0;
@@ -557,11 +568,24 @@ struct ProjectedVertex {
 // saturates at ~12 tiles.
 constexpr int kDefaultZoomScale = 0x100;
 
+// Draw-distance scale: fog reaches opaque, the visibility march ends and the
+// Azra placement range ends 1.5x farther out than the original look.
+constexpr float kDrawDistanceScale = 1.5f;
+
+float FogOpaqueTiles(int fogPercent) {
+    if (fogPercent <= 0) return 1e9f;
+    static const float kScale = static_cast<float>(Zone::FogScaleFor(kDefaultZoomScale));
+    return 15.0f * 4096.0f * 100.0f * kDrawDistanceScale /
+           (kScale * static_cast<float>(fogPercent));
+}
+
 float FogScalar(float depthWorld, int fogPercent) {
     static const float kScale = static_cast<float>(Zone::FogScaleFor(kDefaultZoomScale));
-    if (fogPercent == 100) return std::clamp(depthWorld * kScale / 256.0f, 0.0f, 65535.0f);
+    if (fogPercent == 100)
+        return std::clamp(depthWorld * kScale / (256.0f * kDrawDistanceScale), 0.0f, 65535.0f);
     // M123: the Fog setting scales `engine+0x5c8` and nothing else.
-    const float scale = kScale * static_cast<float>(fogPercent) / 100.0f;
+    const float scale =
+        kScale * static_cast<float>(fogPercent) / (100.0f * kDrawDistanceScale);
     return std::clamp(depthWorld * scale / 256.0f, 0.0f, 65535.0f);
 }
 
@@ -581,16 +605,18 @@ Zone::VisibilityTier VisibilityTierForFog(int fogPercent, bool extendRange,
     constexpr int kMinDenseSteps = 10;
     const int base = tier.maxSteps;
     int steps = base;
-    if (fogPercent < 100)
-        steps = fogPercent <= 0 ? kMaxSteps : (base * 100 + fogPercent - 1) / fogPercent;
-    else if (fogPercent > 100)
-        // Denser fog pulls the drawn edge in behind the point it goes
-        // opaque -- the mirror of the arm above: at 200% everything past
-        // ~6 tiles is pure fog, so marching out to the base only rays and
-        // faces what the player cannot see. Adaptive fog walks here.
-        steps = (base * 100) / fogPercent;
+    if (fogPercent <= 0) {
+        steps = kMaxSteps;
+    } else {
+        // The fog goes opaque at half the tier's range; the draw-distance
+        // scale moves that point out, so the march follows it. Denser fog
+        // (the adaptive walk) pulls the edge in behind the opaque point.
+        const float wanted = static_cast<float>(base) * 100.0f * kDrawDistanceScale /
+                             static_cast<float>(fogPercent);
+        steps = static_cast<int>(std::ceil(wanted));
+    }
     if (extendRange) steps += 2;
-    steps = std::clamp(steps, fogPercent > 100 ? kMinDenseSteps : base, kMaxSteps);
+    steps = std::clamp(steps, fogPercent > 100 ? kMinDenseSteps : 1, kMaxSteps);
     if (steps == base) return tier;
     tier.rayCount = tier.rayCount * steps / base;
     tier.angleStep = tier.angleStep * base / steps;
@@ -1704,7 +1730,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                   // refills every vertex rather than trusting one another
                   // frame filled.
                   uint64_t fillSerial = ~uint64_t{0},
-                  ZoneRenderer::RecordPhases* ph = nullptr) {
+                  ZoneRenderer::RecordPhases* ph = nullptr, float fogMix = 1.0f) {
     // Chunk-phase instrumentation: `modelBody` times the face loop after
     // the placement matrix. Null `ph` -- every non-chunk caller -- skips
     // the clocks entirely.
@@ -1882,6 +1908,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         out.depthWorld = in.forward * kTileScale;
         out.light = in.light;
         out.fog = FogScalar(out.depthWorld, fogPercent);
+        if (fogMix < 1.0f) out.fog += (65535.0f - out.fog) * (1.0f - fogMix);
 #ifdef SK_VITA_GXM_VS_TRANSFORM
         if (sink.gpuViewSpace()) {
             // The vertex shader maps to the screen; u/v stay raw texel
@@ -2424,6 +2451,20 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         m_VisibilityCapacityGrowths = scratch.capacityGrowths;
     }
     if (record) record->raycastTiles = visibleTiles;
+    // The original visible-entity pass draws only placements standing in a
+    // tile the visibility fan reached. Keep that fan's own tile mask here,
+    // before the ring and view-cone additions that exist for surfaces.
+    std::vector<uint8_t> entityTileMask;
+    if (gpuFrame && !objectProbes && zone.width() > 0 && zone.height() > 0) {
+        entityTileMask.assign(
+            static_cast<size_t>(zone.width()) * static_cast<size_t>(zone.height()), 0);
+        for (const auto& t : visibleTiles) {
+            if (t.first >= 0 && t.second >= 0 && t.first < zone.width() &&
+                t.second < zone.height())
+                entityTileMask[static_cast<size_t>(t.second) * static_cast<size_t>(zone.width()) +
+                               static_cast<size_t>(t.first)] = 1;
+        }
+    }
     // M139, a port addition: the tiles around the camera, whatever their
     // bearing. The engine's fan is 140 degrees wide and passes through the
     // camera, so a surface more than ~70 degrees off the facing never enters
@@ -2587,9 +2628,9 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // denser fog hides models the range would still pay for: at 200% the
     // opaque point is ~6 tiles out. At the default density the 10-tile cap
     // is the smaller one and nothing changes.
-    float modelRangeTiles = 10.0f;
-    if (fogPercent > 100)
-        modelRangeTiles = std::min(modelRangeTiles, 1200.0f / static_cast<float>(fogPercent));
+    float modelRangeTiles = 10.0f * kDrawDistanceScale;
+    const float fogOpaqueTiles = FogOpaqueTiles(fogPercent);
+    if (fogPercent > 100) modelRangeTiles = std::min(modelRangeTiles, fogOpaqueTiles);
     float cosYaw = std::cos(camera.yaw), sinYaw = std::sin(camera.yaw);
     float cosPitch = std::cos(camera.pitch), sinPitch = std::sin(camera.pitch);
     // forward = (cosYaw, sinYaw, 0); right = (sinYaw, -cosYaw, 0); up = (0,0,1)
@@ -2622,6 +2663,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     }
 
     const auto& entityModels = reuse ? reuse->entityModels : resolvedModels;
+    const bool haveEntityModels = models && entityModels.size() == entities.size();
 
     enum RangeStatus : uint8_t { WithinRange, SkipModel, AuditModel };
     std::vector<RangeStatus> rangeStatus;
@@ -2634,7 +2676,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         m_GpuDistantModels.clear();
         const bool limitGround = limitModelsToTerrainRange &&
             camX >= 0.0f && camY >= 0.0f && camX < zone.width() && camY < zone.height();
-        if ((limitGround || limitFoliageToTerrainRange || auditGpuTerrainRange) && !faces.empty()) {
+        if (haveEntityModels &&
+            (limitGround || limitFoliageToTerrainRange || auditGpuTerrainRange) && !faces.empty()) {
             // Project the whole terrain onto an octagon of axes. Each plane
             // supports every submitted face, even terrain behind a ridge.
             constexpr float diagonal = 0.70710678f;
@@ -2726,6 +2769,84 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 }
             }
         }
+    }
+
+    // Smooth appearance: serial fade update. A placement fades out when its
+    // tile leaves the visibility fan or the range cull drops it, and fades
+    // in when it becomes drawable again; the fade drives the model's fog
+    // toward the opaque ceiling so it emerges from the haze instead of
+    // popping in by tile-shaped sections.
+    std::vector<float> entityFade;
+    if (gpuFrame && !objectProbes && haveEntityModels) {
+        constexpr float kFadeSeconds = 0.45f;
+        const RenderClock::time_point fadeNow = RenderClock::now();
+        float dt = 0.0f;
+        if (g_entityFadeStarted)
+            dt = std::clamp(std::chrono::duration<float>(fadeNow - g_entityFadeLast).count(),
+                            0.0f, 0.1f);
+        g_entityFadeStarted = true;
+        g_entityFadeLast = fadeNow;
+        if (g_entityFadeZoneSerial != zoneSerial) {
+            g_entityFade.clear();
+            g_entityFadeKeys.clear();
+            g_entityFadeZoneSerial = zoneSerial;
+        }
+        auto fadeKey = [](const PlacedEntity& e) {
+            // A creature and its attached weapon share an interpolation key.
+            return EntityFadeKey{e.interpKey, e.modelArchiveIndex, e.objectId};
+        };
+        size_t firstChanged = 0;
+        const size_t shared = std::min(g_entityFadeKeys.size(), entities.size());
+        while (firstChanged < shared &&
+               g_entityFadeKeys[firstChanged] == fadeKey(entities[firstChanged])) {
+            ++firstChanged;
+        }
+        std::map<EntityFadeKey, float> movedFade;
+        if (firstChanged < shared) {
+            for (size_t i = firstChanged; i < g_entityFadeKeys.size(); ++i) {
+                if (std::get<0>(g_entityFadeKeys[i])) {
+                    movedFade.emplace(g_entityFadeKeys[i], g_entityFade[i]);
+                }
+            }
+        }
+        g_entityFade.resize(entities.size(), 0.0f);
+        g_entityFadeKeys.resize(entities.size());
+        for (size_t i = firstChanged; i < entities.size(); ++i) {
+            const auto key = fadeKey(entities[i]);
+            if (i >= shared || key != g_entityFadeKeys[i]) {
+                const auto old = movedFade.find(key);
+                g_entityFade[i] = old == movedFade.end() ? 0.0f : old->second;
+            }
+            g_entityFadeKeys[i] = key;
+        }
+        const float step = dt / kFadeSeconds;
+        for (size_t i = 0; i < entities.size(); ++i) {
+            const PlacedEntity& e = entities[i];
+            const Model* m = entityModels[i];
+            bool drawable = m != nullptr;
+            if (drawable && !entityTileMask.empty()) {
+                const int tx = static_cast<int>(std::floor(e.x / kTileScale));
+                const int ty = static_cast<int>(std::floor(e.y / kTileScale));
+                if (tx < 0 || ty < 0 || tx >= zone.width() || ty >= zone.height() ||
+                    !entityTileMask[static_cast<size_t>(ty) * static_cast<size_t>(zone.width()) +
+                                    static_cast<size_t>(tx)])
+                    drawable = false;
+            }
+            if (drawable && limitModelDistance) {
+                const float dx = e.x / kTileScale - camX;
+                const float dy = e.y / kTileScale - camY;
+                const float distanceSq = dx * dx + dy * dy;
+                const float radius =
+                    std::sqrt(m->boundsRadiusSqXZ) * std::fabs(e.scale) / kTileScale;
+                const float maxDistance = std::min(modelRangeTiles + radius, fogOpaqueTiles);
+                if (distanceSq > maxDistance * maxDistance) drawable = false;
+            }
+            float& f = g_entityFade[i];
+            const float target = drawable ? 1.0f : 0.0f;
+            f = target > f ? std::min(target, f + step) : std::max(target, f - step);
+            if (f <= 0.001f && !drawable) f = 0.0f;
+        }
+        entityFade = g_entityFade;
     }
 
     auto* modelSpans = gpuFrame ? gpuFrame->modelSpans : nullptr;
@@ -2938,13 +3059,27 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         // M8: placed entities (props, monsters, doors, ...) resolved via
         // world/entity_types.h + world/model_archive.h -- see this class's
         // header comment for how model coordinates map onto the world.
-        if (models) {
+        if (haveEntityModels) {
             for (size_t entityIndex = entityBegin; entityIndex < entityEnd; ++entityIndex) {
                 const RangeStatus range = rangeStatus.empty() ? WithinRange : rangeStatus[entityIndex];
                 if (range == SkipModel) continue;
                 const PlacedEntity& pe = entities[entityIndex];
                 const Model* model = entityModels[entityIndex];
                 if (!model) continue;
+                float placementFade = 1.0f;
+                if (!entityFade.empty()) {
+                    placementFade = entityFade[entityIndex];
+                    if (placementFade <= 0.0f) continue;
+                    if (!entityTileMask.empty()) {
+                        const int etx = static_cast<int>(std::floor(pe.x / kTileScale));
+                        const int ety = static_cast<int>(std::floor(pe.y / kTileScale));
+                        if (etx < 0 || ety < 0 || etx >= zone.width() || ety >= zone.height() ||
+                            !entityTileMask[static_cast<size_t>(ety) *
+                                                 static_cast<size_t>(zone.width()) +
+                                             static_cast<size_t>(etx)])
+                            continue;
+                    }
+                }
 
                 // Position/axis assumptions (undocumented in MODEL_FORMAT.md,
                 // see zone_renderer.h): the model's local-space vertex units
@@ -2977,15 +3112,31 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     const float dy = baseTileY - camY;
                     const float distanceSq = dx * dx + dy * dy;
                     if (distanceSq > kRangeTiles * kRangeTiles) {
-                        const float radius = std::sqrt(model->boundsRadiusSq) *
+                        // Horizontal extent only: the placement's own distance
+                        // is horizontal, so the 3D sphere (dominated by height
+                        // for trees, doors, lanterns) is not the slack it gets.
+                        const float radius = std::sqrt(model->boundsRadiusSqXZ) *
                                              std::fabs(pe.scale) / kTileScale;
-                        const float maxDistance = kRangeTiles + radius;
+                        // Never past the fog-opaque boundary: inside it a
+                        // model still fades out with distance; beyond it
+                        // only a fog-coloured silhouette could draw.
+                        const float maxDistance = std::min(kRangeTiles + radius, fogOpaqueTiles);
                         if (distanceSq > maxDistance * maxDistance) continue;
                     }
                 }
+                float boundaryFade = 1.0f;
+                if (limitModelDistance) {
+                    const float bdx = baseTileX - camX;
+                    const float bdy = baseTileY - camY;
+                    const float distTiles = std::sqrt(bdx * bdx + bdy * bdy);
+                    const float rXZ = std::sqrt(model->boundsRadiusSqXZ) *
+                                      std::fabs(pe.scale) / kTileScale;
+                    const float maxDistance = std::min(modelRangeTiles + rXZ, fogOpaqueTiles);
+                    boundaryFade = std::clamp((maxDistance - distTiles) / 2.0f, 0.0f, 1.0f);
+                }
                 // M71: `Actor3D_TransformAndSubmitModel`'s own `-0x40` -- see
                 // kEntityDrawZOffset. The offset is a *render* constant, not a
-                // position one, so it deliberately lives here rather than in
+                                // position one, so it deliberately lives here rather than in
                 // the placement: collision, tile stamps, use-range and the
                 // automap all keep reading the .ent Z the engine stores.
                 float baseZ = pe.z + kEntityDrawZOffset;
@@ -3014,7 +3165,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             pe.flashLevel, fogPercent, probeFrustum ? &*probeFrustum : nullptr,
                             screenSizeCull,
                             record ? slot : nullptr, reuse ? slot : nullptr,
-                            m_ModelFillSerial, ph);
+                            m_ModelFillSerial, ph, placementFade * boundaryFade);
                 if (range == AuditModel)
                     auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {

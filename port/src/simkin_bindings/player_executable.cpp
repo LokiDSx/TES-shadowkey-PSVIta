@@ -370,7 +370,8 @@ void PlayerExecutable::VisitStore(int category) {
         m_GodVendor->ZeroLinePrice(line);
         m_Stack->mutableProducts().ZeroPrice(typeId);
     }
-    std::printf("  Player: God Vendor contains %zu items\n", m_GodVendor->stock().size());
+    std::printf("  Player: God Vendor contains %lu items\n",
+                static_cast<unsigned long>(m_GodVendor->stock().size()));
 
     // `player+0xf84 = f88`, then FUN_10034f38(screen, 1) and
     // FUN_1002c274(controller, 5) -- the buy page of the store screen, the

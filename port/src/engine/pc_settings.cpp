@@ -22,10 +22,10 @@ struct Labels {
     const char* aspect;  // M120
     const char* off;     // M125
     const char* mouseLook;  // M125
-    const char* minimap;    // the Vita's row-3 switch: the corner minimap
+    const char* minimap;    // the Vita's corner minimap switch
     const char* autoCenter; // the pitch return-to-level switch
     const char* renderer;   // M129
-    const char* lookSpeed;  // the Vita's row-5: the vertical look's rate
+    const char* lookSpeed;  // the Vita's vertical look rate
     const char* page;       // M133: the Options row and the page title
     const char* godMode;    // the cheat rows
     const char* invisible;
@@ -237,8 +237,7 @@ bool PcSettingsStore::Save() const {
                  "# resolution: 1 = original 176x208, 0 = auto (follow the window), 2..6 = "
                  "that multiple\n"
                  "# framerate: 25 = original, -1 = v-sync, 0 = unlimited, else frames a second\n"
-                 "#      (the Vita build's row offers only 17 and 20, and its lock in code\n"
-                 "#      reads any other stored value as the 17 default)\n"
+                 "#      (the Vita build always uses 25 FPS)\n"
                  "# aspect: 0 = original, -1 = auto (fill the window), else w*100+h "
                  "(1609 = 16:9)\n"
                  "# fog: density in percent of the original, 100 = original, 0 = off -- kept\n"
@@ -270,10 +269,12 @@ std::string PcSettingsStore::RowText(int row, int language) const {
         return std::string(labels.resolution) + ": " +
                ResolutionValueText(settings_.resolutionScale(), language);
     }
+#ifndef SK_VITA
     if (row == kRowFrameRate) {
         return std::string(labels.frameRate) + ": " +
                FrameRateValueText(settings_.frameRate(), language);
     }
+#endif
     if (row == kRowAspect) {
         return std::string(labels.aspect) + ": " + AspectValueText(settings_.aspect(), language);
     }
@@ -315,8 +316,10 @@ std::string PcSettingsStore::RowText(int row, int language) const {
 void PcSettingsStore::Cycle(int row, int delta) {
     if (row == kRowResolution) {
         settings_.resolutionIndex = Wrap(settings_.resolutionIndex + delta, kResolutionOptionCount);
+#ifndef SK_VITA
     } else if (row == kRowFrameRate) {
         settings_.frameRateIndex = Wrap(settings_.frameRateIndex + delta, kFrameRateOptionCount);
+#endif
     } else if (row == kRowAspect) {
         settings_.aspectIndex = Wrap(settings_.aspectIndex + delta, kAspectOptionCount);
     } else if (row == kRowMouseLook) {

@@ -1331,14 +1331,24 @@ target_link_libraries(launcher_smoke PRIVATE puff ole32 windowscodecs winhttp)
 # options.s, the hi-res compositor and the controller mapping. Compiles the
 # font sources itself (they are shadowkey_port's, not a library's) for the
 # label-width check.
-add_executable(pc_settings_smoke
-  src/tests/m119_pc_settings_smoke.cpp
-  src/graphics/bitmap_font.cpp
-  src/assets/gdr_font.cpp
-  src/assets/sprite_archive.cpp
-)
-target_link_libraries(pc_settings_smoke PRIVATE sk_bindings sk_render3d sk_world)
-target_compile_definitions(pc_settings_smoke PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+if(NOT VITA)
+  add_executable(pc_settings_smoke
+    src/tests/m119_pc_settings_smoke.cpp
+    src/graphics/bitmap_font.cpp
+    src/assets/gdr_font.cpp
+    src/assets/sprite_archive.cpp
+  )
+  target_link_libraries(pc_settings_smoke PRIVATE sk_bindings sk_render3d sk_world)
+  target_compile_definitions(pc_settings_smoke PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+  # Exercise the Vita settings table with the host compiler.
+  add_executable(vita_frame_rate_smoke
+    src/tests/vita_frame_rate_smoke.cpp
+    src/engine/pc_settings.cpp
+  )
+  target_include_directories(vita_frame_rate_smoke PRIVATE src)
+  target_compile_definitions(vita_frame_rate_smoke PRIVATE SK_VITA)
+endif()
 
 # M129: the Direct3D 11 renderer against the software rasterizer, on WARP
 # (Windows' software Direct3D device, so no GPU is needed) -- see

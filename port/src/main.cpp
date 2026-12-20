@@ -56,6 +56,7 @@
 #include "assets/string_table.h"
 #include "assets/zone_display_names.h"
 #include "audio/audio_engine.h"
+#include "engine/adaptive_fog.h"
 #include "engine/frame_interpolation.h"
 #include "engine/game_clock.h"
 #include "engine/gamepad_map.h"
@@ -123,6 +124,7 @@
 #include "simkin_bindings/game_constants.h"
 #include "simkin_bindings/ghost_mode.h"
 #include "simkin_bindings/player_move.h"
+#include "simkin_bindings/creature_tile_index.h"
 #include "simkin_bindings/effects.h"
 #include "simkin_bindings/use_prompt.h"
 #include "simkin_bindings/button_executable.h"
@@ -3944,8 +3946,8 @@ bool MakeVitaDataRoot() {
 #endif
 
 // Adaptive fog -- opt-in with the empty `adaptive-fog` file in the data
-// root. While the smoothed frame rate sits under the band's floor on two
-// evaluations in a row, outside the post-load warmup, the effective
+// root. When two consecutive frames and the smoothed frame rate fall below
+// the band's floor, outside the post-load warmup, the effective
 // density walks up the shipped ladder (sk::kFogDensities), and over its
 // ceiling it walks back down to the player's own setting, which
 // is never written back: the override only lives in
@@ -3960,7 +3962,6 @@ namespace {
 // follows the frame cap instead -- AdaptiveFogBand below.
 constexpr float kFogFloorFps = 21.0f;     // below this, thicken the fog
 constexpr float kFogCeilFps = 21.5f;      // above this, give the density back
-constexpr long long kFogStepDwellMs = 3000;  // minimum ms between steps
 // The band the smoothed frame rate is judged against for this build's
 // frame cap: a frame under the cap is the floor, a half under it the
 // ceiling. A zone that holds the cap reads over the ceiling and gives
@@ -3978,96 +3979,27 @@ void AdaptiveFogBand(int frameCap, float& floorFps, float& ceilFps) {
     ceilFps = kFogCeilFps;
 #endif
 }
-// After a loading or menu gap the first frames stream their zone in and
-// read far below the floor no matter what the zone costs steady-state, so
-// no up-step is taken for this long: a load must not ratchet the density
-// to the top of the ladder before the zone has settled.
-constexpr long long kFogWarmupMs = 8000;
+bool g_adaptiveFogEnabled = false;
+sk::AdaptiveFog g_adaptiveFog;
 
-struct AdaptiveFog {
-    bool enabled = false;
-    int percent = 100;      // current density, never below the player's
-    float emaMs = 0.0f;     // smoothed frame time
-    long long lastFrameMs = 0;
-    long long lastStepMs = 0;
-    long long warmupUntilMs = 0;  // no up-steps before this instant
-    int upStrikes = 0;           // consecutive below-floor evaluations
-};
-AdaptiveFog g_adaptiveFog;
-
-// The next density on the shipped ladder in `direction`, never stepping
-// below the player's own setting. 0 when there is none.
-int NextFogDensity(int current, int playerPercent, bool up) {
-    int found = 0;
-    for (int density : sk::kFogDensities) {
-        if (up) {
-            if (density > current && (!found || density < found)) found = density;
-        } else if (density < current && density >= playerPercent &&
-                   (!found || density > found)) {
-            found = density;
-        }
-    }
-    return found;
-}
-
-// Once per rendered frame: smooth the frame time, then step the density
-// at most every kFogStepDwellMs. Returns the percent to hand the renderer.
-// `frameCap` is this build's frames-per-second cap (main.cpp's
-// LockedFrameRate); the fog band is judged against it, not a fixed rate.
 int UpdateAdaptiveFog(int playerPercent, int frameCap) {
-    AdaptiveFog& s = g_adaptiveFog;
-    if (!s.enabled) return playerPercent;
+    if (!g_adaptiveFogEnabled) return playerPercent;
     float floorFps = 0.0f, ceilFps = 0.0f;
     AdaptiveFogBand(frameCap, floorFps, ceilFps);
     const long long now = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (!s.lastFrameMs) {
-        // First frame: start from the player's own density.
-        s.percent = playerPercent;
-        s.lastFrameMs = now;
-        s.lastStepMs = now;
-        s.warmupUntilMs = now + kFogWarmupMs;
-        return s.percent;
-    }
-    if (s.percent < playerPercent) s.percent = playerPercent;  // the player raised it
-    const long long dt = now - s.lastFrameMs;
-    s.lastFrameMs = now;
-    // The 5 ms floor drops a same-frame second call (a GPU path that fell
-    // through to the software one) so it cannot drag the average down;
-    // the 1000 ms ceiling drops loading and menu gaps -- and re-arms the
-    // warmup, because the frames after such a gap stream their zone in.
-    if (dt > 5 && dt < 1000)
-        s.emaMs = s.emaMs > 0 ? s.emaMs * 0.9f + static_cast<float>(dt) * 0.1f
-                              : static_cast<float>(dt);
-    if (dt >= 1000) {
-        s.warmupUntilMs = now + kFogWarmupMs;
-        s.upStrikes = 0;
-    }
-    if (s.emaMs <= 0 || now - s.lastStepMs < kFogStepDwellMs) return s.percent;
-    const float fps = 1000.0f / s.emaMs;
-    int step = 0;
-    if (fps < floorFps) {
-        // One slow evaluation is a hitch (a streaming stall, a menu
-        // transition); two in a row is a slow zone, and only that thickens
-        // the fog. A hitch inside the warmup counts for neither.
-        if (now >= s.warmupUntilMs && ++s.upStrikes >= 2) {
-            step = NextFogDensity(s.percent, playerPercent, true);
-            s.upStrikes = 0;
-        }
-    } else {
-        s.upStrikes = 0;
-        if (fps > ceilFps) step = NextFogDensity(s.percent, playerPercent, false);
-    }
-    if (!step) return s.percent;
-    s.percent = step;
-    s.lastStepMs = now;
+    const int percent = g_adaptiveFog.Update(playerPercent, floorFps, ceilFps, now);
 #ifdef SK_VITA_RENDER_REPORT
-    char detail[96];
-    std::snprintf(detail, sizeof(detail), " | fps %.1f | fog %d | player %d",
-                  static_cast<double>(fps), s.percent, playerPercent);
-    sk::WriteRenderReport("GXM adaptive fog", 0, 0, detail);
+    static int reportedPercent = percent;
+    if (percent != reportedPercent) {
+        reportedPercent = percent;
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), " | fps %.1f | fog %d | player %d",
+                      static_cast<double>(g_adaptiveFog.fps()), percent, playerPercent);
+        sk::WriteRenderReport("GXM adaptive fog", 0, 0, detail);
+    }
 #endif
-    return s.percent;
+    return percent;
 }
 }  // namespace
 
@@ -4176,19 +4108,14 @@ bool StartFullscreen() {
     return !(fromEnvironment && fromEnvironment[0] == '0');
 }
 
-// The Vita build's frame lock. The Frame Rate row offers the device's own
-// two rates -- 17 by default, 20 for a smoother view (pc_settings.h's
-// kFrameRates) -- and the simulation runs on the original 40ms tick
-// either way, so this is pacing only. Anything else reaching here -- a
-// stale cfg written against the old list (22, 25), V-Sync, Unlimited --
-// reads as the default 17, so an upgraded install lands on it too.
-// Other builds keep their free choice.
+// The Vita build draws directly on the original 25 Hz simulation tick.
 int LockedFrameRate(int fps) {
 #ifdef SK_VITA
-    if (fps == sk::kFrameRateVitaMax) return sk::kFrameRateVitaMax;
-    return sk::kFrameRateVitaDefault;
-#endif
+    (void)fps;
+    return sk::kFrameRateOriginal;
+#else
     return fps;
+#endif
 }
 
 }  // namespace
@@ -5366,6 +5293,8 @@ int main(int argc, char** argv) {
     // frame_interpolation.h), and whether the tick that just ran ended in
     // the 3D view -- only then is there anything to draw between ticks.
     sk::FrameInterpolator gameplayFrames;
+    std::vector<sk::PlacedEntity> frameEntities;
+    std::vector<sk::SpriteBillboard> frameBillboards;
     bool tickWasGameplay = false;
     sk::HiResScene hiResScene;
     int sceneScale = 1;
@@ -5459,7 +5388,7 @@ int main(int argc, char** argv) {
         std::ifstream probeParallelProbe(std::string(kVitaDataRoot) + "/no-gxm-probe-parallel");
         zoneRenderer.parallelObjectProbes = !probeParallelProbe.good();
         std::ifstream adaptiveFogProbe(std::string(kVitaDataRoot) + "/adaptive-fog");
-        g_adaptiveFog.enabled = adaptiveFogProbe.good();
+        g_adaptiveFogEnabled = adaptiveFogProbe.good();
         // The OS leaves titles on their stock arm clock (333 MHz is the
         // usual reading) unless the title asks for more, so ask for the
         // official 444 at startup -- only upwards, though: an overclock
@@ -5513,7 +5442,7 @@ int main(int argc, char** argv) {
                               zoneRenderer.parallelObjectProbes
                                   ? " | worker pool"
                                   : " | single thread (no-gxm-probe-parallel)");
-        if (g_adaptiveFog.enabled) {
+        if (g_adaptiveFogEnabled) {
             float fogFloor = 0.0f, fogCeil = 0.0f;
             AdaptiveFogBand(LockedFrameRate(pcSettings.settings().frameRate()), fogFloor,
                             fogCeil);
@@ -5521,7 +5450,7 @@ int main(int argc, char** argv) {
             std::snprintf(fogFlag, sizeof(fogFlag),
                           " | on | floor %.0f fps | ceiling %.1f fps | warmup %.0f s",
                           static_cast<double>(fogFloor), static_cast<double>(fogCeil),
-                          static_cast<double>(kFogWarmupMs) / 1000.0);
+                          static_cast<double>(sk::AdaptiveFog::kWarmupMs) / 1000.0);
             sk::WriteRenderReport("GXM adaptive fog", 0, 0, fogFlag);
         }
         std::ifstream distanceProbe(std::string(kVitaDataRoot) + "/no-azra-model-cull");
@@ -5804,6 +5733,8 @@ int main(int argc, char** argv) {
     sk::Backbuffer menuWide;
     sk::Backbuffer menuBackdrop;  // a menu's MenuBackground sprite on its own
     sk::Backbuffer menuSoft;      // the softened frame, when there is none
+    sk::Backbuffer lastMenuSoftSrc;
+    bool haveMenuSoft = false;
 #ifdef SK_VITA_GXM
     const bool staticMenuEnabled =
         !std::ifstream(std::string(kVitaDataRoot) + "/no-gxm-menu-idle").good();
@@ -5818,33 +5749,86 @@ int main(int argc, char** argv) {
     };
 #endif
     auto softenInto = [&](const sk::Backbuffer& src, sk::Backbuffer& dst) {
-        // A separable box average, 17 wide: enough that 8-pixel lettering
-        // becomes tone, cheap enough to run on every menu frame.
+        // A separable box average, 17 wide. Same integer sums as the
+        // 17-tap loop, carried across each line instead of re-added.
         constexpr int kRadius = 8;
         const int w = src.width(), h = src.height();
+        if (w <= 0 || h <= 0) return;
         dst.Resize(w, h);
         std::vector<uint16_t> pass(static_cast<size_t>(w) * h);
-        auto average = [&](auto read, auto write, int count, int lines) {
-            for (int line = 0; line < lines; ++line) {
-                for (int i = 0; i < count; ++i) {
-                    int r = 0, g = 0, b = 0, n = 0;
-                    for (int k = -kRadius; k <= kRadius; ++k) {
-                        const int j = i + k;
-                        if (j < 0 || j >= count) continue;
-                        const uint16_t c = read(line, j);
-                        r += (c >> 11) & 0x1f;
-                        g += (c >> 5) & 0x3f;
-                        b += c & 0x1f;
-                        ++n;
-                    }
-                    write(line, i, static_cast<uint16_t>(((r / n) << 11) | ((g / n) << 5) | (b / n)));
+        for (int y = 0; y < h; ++y) {
+            const uint16_t* row = src.Row(y);
+            uint16_t* out = pass.data() + static_cast<size_t>(y) * w;
+            int r = 0, g = 0, b = 0, n = 0;
+            const int first = (std::min)(kRadius, w - 1);
+            for (int k = 0; k <= first; ++k) {
+                const uint16_t c = row[k];
+                r += (c >> 11) & 0x1f;
+                g += (c >> 5) & 0x3f;
+                b += c & 0x1f;
+                ++n;
+            }
+            for (int x = 0; x < w; ++x) {
+                out[x] = static_cast<uint16_t>(((r / n) << 11) | ((g / n) << 5) | (b / n));
+                const int add = x + kRadius + 1;
+                if (add < w) {
+                    const uint16_t c = row[add];
+                    r += (c >> 11) & 0x1f;
+                    g += (c >> 5) & 0x3f;
+                    b += c & 0x1f;
+                    ++n;
+                }
+                const int rem = x - kRadius;
+                if (rem >= 0) {
+                    const uint16_t c = row[rem];
+                    r -= (c >> 11) & 0x1f;
+                    g -= (c >> 5) & 0x3f;
+                    b -= c & 0x1f;
+                    --n;
                 }
             }
-        };
-        average([&](int y, int x) { return src.Row(y)[x]; },
-                [&](int y, int x, uint16_t c) { pass[static_cast<size_t>(y) * w + x] = c; }, w, h);
-        average([&](int x, int y) { return pass[static_cast<size_t>(y) * w + x]; },
-                [&](int x, int y, uint16_t c) { dst.Row(y)[x] = c; }, h, w);
+        }
+        std::vector<int> vr(w, 0), vg(w, 0), vb(w, 0);
+        int rows = 0;
+        const int firstRow = (std::min)(kRadius, h - 1);
+        for (int k = 0; k <= firstRow; ++k) {
+            const uint16_t* in = pass.data() + static_cast<size_t>(k) * w;
+            for (int x = 0; x < w; ++x) {
+                const uint16_t c = in[x];
+                vr[x] += (c >> 11) & 0x1f;
+                vg[x] += (c >> 5) & 0x3f;
+                vb[x] += c & 0x1f;
+            }
+            ++rows;
+        }
+        for (int y = 0; y < h; ++y) {
+            uint16_t* out = dst.Row(y);
+            for (int x = 0; x < w; ++x)
+                out[x] = static_cast<uint16_t>(((vr[x] / rows) << 11) | ((vg[x] / rows) << 5) |
+                                               (vb[x] / rows));
+            const int add = y + kRadius + 1;
+            if (add < h) {
+                const uint16_t* in = pass.data() + static_cast<size_t>(add) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint16_t c = in[x];
+                    vr[x] += (c >> 11) & 0x1f;
+                    vg[x] += (c >> 5) & 0x3f;
+                    vb[x] += c & 0x1f;
+                }
+                ++rows;
+            }
+            const int rem = y - kRadius;
+            if (rem >= 0) {
+                const uint16_t* in = pass.data() + static_cast<size_t>(rem) * w;
+                for (int x = 0; x < w; ++x) {
+                    const uint16_t c = in[x];
+                    vr[x] -= (c >> 11) & 0x1f;
+                    vg[x] -= (c >> 5) & 0x3f;
+                    vb[x] -= c & 0x1f;
+                }
+                --rows;
+            }
+        }
     };
     auto dim565 = [](uint16_t c, int k256) -> uint16_t {
         const int r = ((c >> 11) & 0x1f) * k256 >> 8;
@@ -5911,7 +5895,16 @@ int main(int argc, char** argv) {
         // backdrop sprite, and would otherwise read backwards.
         const sk::Backbuffer* margin = nullptr;
         if (!scene) {
-            softenInto(backdrop ? *backdrop : native, menuSoft);
+            const sk::Backbuffer& softSrc = backdrop ? *backdrop : native;
+#ifdef SK_VITA_GXM
+            if (!haveMenuSoft || !sameMenuPixels(lastMenuSoftSrc, softSrc)) {
+                softenInto(softSrc, menuSoft);
+                lastMenuSoftSrc = softSrc;
+                haveMenuSoft = true;
+            }
+#else
+            softenInto(softSrc, menuSoft);
+#endif
             margin = &menuSoft;
         }
         auto level = [&](int distance, int span) {
@@ -7071,8 +7064,9 @@ int main(int argc, char** argv) {
         mpLoadFromHost = true;
         mpNotifiedLevel.clear();
         stack.RequestZoneChange(mpIncomingLevel);
-        std::printf("multiplayer: joining %s (%zu entities from the host)\n",
-                    mpIncomingLevel.c_str(), mpRestoreNetIds.size());
+        std::printf("multiplayer: joining %s (%lu entities from the host)\n",
+                    mpIncomingLevel.c_str(),
+                    static_cast<unsigned long>(mpRestoreNetIds.size()));
     };
     mpWorld.onPlayerLeft = [&](int, const std::string& name) {
         mpAvatar = RemoteAvatar{};
@@ -8637,11 +8631,11 @@ int main(int argc, char** argv) {
                         savedLevel.Read(savedStream, savedKindForType);
                     }
                     restoringLevel = !savedStream.failed();
-                    std::printf("shadowkey-port: %s.dat -- %s (%zu saved entities)\n",
+                    std::printf("shadowkey-port: %s.dat -- %s (%lu saved entities)\n",
                                 stack.requestedZone().c_str(),
                                 restoringLevel ? "restoring the level from current.sav"
                                                : "unreadable, loading from the .ent",
-                                savedLevel.entities.size());
+                                static_cast<unsigned long>(savedLevel.entities.size()));
                 }
                 // M134: a door-class placement the level author *named* but
                 // gave no script (`!portcullis` GTA/GTB in delfhide,
@@ -9242,9 +9236,11 @@ int main(int argc, char** argv) {
                                     ex.toString().ptr());
                     }
                 }
-                std::printf("shadowkey-port: %zu live monster(s), %zu live door(s), %zu live "
+                std::printf("shadowkey-port: %lu live monster(s), %lu live door(s), %lu live "
                             "pickup(s) loaded\n",
-                            gameMonsters.size(), gameDoors.size(), gamePickups.size());
+                            static_cast<unsigned long>(gameMonsters.size()),
+                            static_cast<unsigned long>(gameDoors.size()),
+                            static_cast<unsigned long>(gamePickups.size()));
 
 #ifdef SK_VITA_RENDER_REPORT
                 if (quickSaveLoad) {
@@ -9295,9 +9291,9 @@ int main(int argc, char** argv) {
                                 m.script->SetExpWorth(share);
                             }
                         }
-                        std::printf("shadowkey-port: SetZone(%d, %d) -> %zu creature(s) worth %d "
+                        std::printf("shadowkey-port: SetZone(%d, %d) -> %lu creature(s) worth %d "
                                     "each\n",
-                                    zoneId, zoneXp, counted, share);
+                                    zoneId, zoneXp, static_cast<unsigned long>(counted), share);
                     }
                     // M38: now that AddTrigger()/SetTrap()/AddEntity() have
                     // run, keep only the placements a trap trigger actually
@@ -9308,8 +9304,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (!gameTraps.empty()) {
-                        std::printf("shadowkey-port: %zu trap placement(s) armed in '%s'\n",
-                                    gameTraps.size(), stack.requestedZone().c_str());
+                        std::printf("shadowkey-port: %lu trap placement(s) armed in '%s'\n",
+                                    static_cast<unsigned long>(gameTraps.size()),
+                                    stack.requestedZone().c_str());
                     }
                 } catch (skParseException& ex) {
                     std::printf("shadowkey-port: PARSE ERROR in zone script Init(): %s\n",
@@ -10335,7 +10332,6 @@ int main(int argc, char** argv) {
                 // constant here (it was 14 units/tick) -- it is the engine's
                 // force-and-friction walk off the creature's Speed stat, see
                 // stepCreature and monster_ai.h.
-                constexpr float kMonsterRadius = 40.0f;     // world units, wall-collision only
                 // M77: `kAggroMaxHeightDelta` and `kLoseInterestTicks`
                 // used to live here -- a vertical gate on acquisition and a
                 // lost-sight grace period. Both were this port's own
@@ -10391,6 +10387,23 @@ int main(int argc, char** argv) {
                 // That is what this port's 48 + 40 contact distance and its
                 // 70-unit crowd push were standing in for; both are gone,
                 // with the 40-unit wall probe.
+                sk_bindings::CreatureTileIndex creatureDoorTiles, creatureMonsterTiles,
+                    creaturePropTiles;
+                bool creatureTilesReady = false;
+                size_t indexedMonsters = 0;
+                auto addCreatureTile = [&](sk_bindings::CreatureTileIndex& tiles, size_t i,
+                                           const auto& entity) {
+                    if (!gameModelCollision.At(entity.modelArchiveIndex).blocks()) return;
+                    tiles.Add(i, static_cast<int>(std::floor(entity.x)),
+                              static_cast<int>(std::floor(entity.y)));
+                };
+                auto updateCreatureTile = [&](const MonsterInstance& m, int oldX, int oldY) {
+                    if (!creatureTilesReady) return;
+                    const size_t i = static_cast<size_t>(&m - gameMonsters.data());
+                    if (i >= indexedMonsters) return;
+                    creatureMonsterTiles.Move(i, oldX, oldY, static_cast<int>(std::floor(m.x)),
+                                               static_cast<int>(std::floor(m.y)));
+                };
                 auto stepCreature = [&](MonsterInstance& m, float dirX, float dirY,
                                         float maxStep) {
                     m.vx = sk_bindings::DecayVelocity(m.vx, sk_bindings::kGroundFriction) +
@@ -10420,48 +10433,72 @@ int main(int argc, char** argv) {
                     auto commit = [&]() {
                         if (motion.x != startX) m.x = static_cast<float>(motion.x);
                         if (motion.y != startY) m.y = static_cast<float>(motion.y);
+                        if (motion.x != startX || motion.y != startY) {
+                            updateCreatureTile(m, startX, startY);
+                        }
                     };
                     // `uVar9 != 0`: an actor with no box is not tested.
                     if (radius == 0 || m.script->entityPassable()) {
                         commit();
                         return;
                     }
-                    // Every other solid, non-passable entity, as the tile's
-                    // list would hold them.
-                    std::vector<sk_bindings::MoveBox> solids;
-                    {
-                        auto add = [&](float ex, float ey, int modelIndex) {
-                            const sk::ModelCollision& c = gameModelCollision.At(modelIndex);
-                            if (!c.blocks()) return;
-                            solids.push_back({static_cast<int>(std::floor(ex)),
-                                              static_cast<int>(std::floor(ey)), c.halfExtentX,
-                                              c.halfExtentY});
-                        };
-                        for (const DoorInstance& d : gameDoors) {
-                            if (d.script->entityOutOfWorld() || d.script->passable()) continue;
-                            add(d.x, d.y, d.modelArchiveIndex);
+                    if (!creatureTilesReady) {
+                        for (size_t i = 0; i < gameDoors.size(); ++i) {
+                            addCreatureTile(creatureDoorTiles, i, gameDoors[i]);
                         }
-                        for (const MonsterInstance& other : gameMonsters) {
+                        for (size_t i = 0; i < gameEntities.size(); ++i) {
+                            addCreatureTile(creaturePropTiles, i, gameEntities[i]);
+                        }
+                        creatureTilesReady = true;
+                    }
+                    for (; indexedMonsters < gameMonsters.size(); ++indexedMonsters) {
+                        const MonsterInstance& other = gameMonsters[indexedMonsters];
+                        creatureMonsterTiles.Add(indexedMonsters,
+                                                 static_cast<int>(std::floor(other.x)),
+                                                 static_cast<int>(std::floor(other.y)));
+                    }
+                    const bool blocksPlayer = !stack.player().ghost() &&
+                        std::fabs((gameCamera.z - sk::kEyeHeightOffset) - m.z) <=
+                            sk::kPlayerBodyHeight * 2.0f;
+                    sk_bindings::MoveBox playerBox{};
+                    if (blocksPlayer) {
+                        playerBox = {static_cast<int>(std::floor(gameCamera.x)),
+                                     static_cast<int>(std::floor(gameCamera.y)),
+                                     sk_bindings::kPlayerRadiusUnits,
+                                     sk_bindings::kPlayerRadiusUnits};
+                    }
+                    // The index tracks positions. Read the script flags and
+                    // heights live because an earlier AI turn can change them.
+                    auto visitSolids = [&](int tx, int ty, const auto& visit) {
+                        auto visitEntity = [&](const auto& entity) {
+                            const auto& c = gameModelCollision.At(entity.modelArchiveIndex);
+                            return visit(sk_bindings::MoveBox{
+                                static_cast<int>(std::floor(entity.x)),
+                                static_cast<int>(std::floor(entity.y)),
+                                c.halfExtentX, c.halfExtentY});
+                        };
+                        for (size_t i : creatureDoorTiles.Find(tx, ty)) {
+                            const DoorInstance& d = gameDoors[i];
+                            if (d.script->entityOutOfWorld() || d.script->passable()) continue;
+                            if (visitEntity(d)) return true;
+                        }
+                        for (size_t i : creatureMonsterTiles.Find(tx, ty)) {
+                            const MonsterInstance& other = gameMonsters[i];
                             if (&other == &m) continue;
                             if (!other.script->alive() || other.script->outOfWorld()) continue;
                             if (other.script->entityPassable()) continue;
                             // Another floor of the same column: the port's
                             // own allowance, as for the player.
                             if (std::fabs(other.z - m.z) > sk::kPlayerBodyHeight * 2.0f) continue;
-                            add(other.x, other.y, other.modelArchiveIndex);
+                            if (!gameModelCollision.At(other.modelArchiveIndex).blocks()) continue;
+                            if (visitEntity(other)) return true;
                         }
-                        for (const sk::PlacedEntity& e : gameEntities) {
-                            add(e.x, e.y, e.modelArchiveIndex);
+                        for (size_t i : creaturePropTiles.Find(tx, ty)) {
+                            if (visitEntity(gameEntities[i])) return true;
                         }
-                        if (!stack.player().ghost() &&
-                            std::fabs((gameCamera.z - sk::kEyeHeightOffset) - m.z) <=
-                                sk::kPlayerBodyHeight * 2.0f) {
-                            solids.push_back({static_cast<int>(std::floor(gameCamera.x)),
-                                              static_cast<int>(std::floor(gameCamera.y)),
-                                              sk_bindings::kPlayerRadiusUnits,
-                                              sk_bindings::kPlayerRadiusUnits});
-                        }
-                    }
+                        return blocksPlayer && (playerBox.x >> 8) == tx &&
+                               (playerBox.y >> 8) == ty && visit(playerBox);
+                    };
                     auto tileRule = [&](int px, int py, int selfX, int selfY) {
                         if (px < 0 || py < 0) return true;
                         const int tx = px >> 8, ty = py >> 8;
@@ -10472,10 +10509,7 @@ int main(int argc, char** argv) {
                                 /*creature=*/true)) {
                             return true;
                         }
-                        for (const sk_bindings::MoveBox& e : solids) {
-                            if ((e.x >> 8) == tx && (e.y >> 8) == ty) return true;
-                        }
-                        return false;
+                        return visitSolids(tx, ty, [](const sk_bindings::MoveBox&) { return true; });
                     };
                     // The same guard the player has, for the same reason: a
                     // creature that begins the tick in a tile the rule
@@ -10495,9 +10529,10 @@ int main(int argc, char** argv) {
                     };
                     world.solidsInTile = [&](int tx, int ty,
                                              std::vector<sk_bindings::MoveBox>& out) {
-                        for (const sk_bindings::MoveBox& e : solids) {
-                            if ((e.x >> 8) == tx && (e.y >> 8) == ty) out.push_back(e);
-                        }
+                        visitSolids(tx, ty, [&](const sk_bindings::MoveBox& box) {
+                            out.push_back(box);
+                            return false;
+                        });
                     };
                     sk_bindings::move_detail::ClampToMap(motion, world, radius);
                     const int steppedVx = motion.vx, steppedVy = motion.vy;
@@ -10931,7 +10966,11 @@ int main(int argc, char** argv) {
                                             static_cast<int>(gameCamera.y))) {
                                     m.script->RequestSurfaceMove(wp->x, wp->y,
                                                                  sk_bindings::kPathNodeSurfaceLift);
-                                    applyTeleport(*m.script, m.x, m.y, m.z);
+                                    const int oldX = static_cast<int>(std::floor(m.x));
+                                    const int oldY = static_cast<int>(std::floor(m.y));
+                                    if (applyTeleport(*m.script, m.x, m.y, m.z)) {
+                                        updateCreatureTile(m, oldX, oldY);
+                                    }
 #if SK_DEBUG_SUITE
                                     // SK_DEBUG_SUITE (M68)
                                     sk_debug::Count("npc.teleported");
@@ -11460,6 +11499,9 @@ int main(int argc, char** argv) {
                     // walks into.
                     const MonsterInstance* aimTarget = nullptr;
                     float rayX = gameCamera.x, rayY = gameCamera.y;
+                    const bool indexedAim = creatureTilesReady &&
+                                            indexedMonsters == gameMonsters.size();
+                    int previousTileX = -1, previousTileY = -1;
                     for (int step = 0;
                          step < kAutoAimRaySteps && !aimTarget && !crosshairOnCreature; ++step) {
                         const int tx = static_cast<int>(std::floor(rayX / sk::kTileScale));
@@ -11471,12 +11513,25 @@ int main(int argc, char** argv) {
                             ty >= gameZone->height() - 1) {
                             break;
                         }
-                        for (const MonsterInstance& m : gameMonsters) {
-                            if (!m.script->alive() || m.script->outOfWorld()) continue;
-                            if (static_cast<int>(std::floor(m.x / sk::kTileScale)) != tx) continue;
-                            if (static_cast<int>(std::floor(m.y / sk::kTileScale)) != ty) continue;
-                            aimTarget = &m;
-                            break;
+                        if (tx != previousTileX || ty != previousTileY) {
+                            previousTileX = tx;
+                            previousTileY = ty;
+                            if (indexedAim) {
+                                for (size_t i : creatureMonsterTiles.Find(tx, ty)) {
+                                    const MonsterInstance& m = gameMonsters[i];
+                                    if (!m.script->alive() || m.script->outOfWorld()) continue;
+                                    aimTarget = &m;
+                                    break;
+                                }
+                            } else {
+                                for (const MonsterInstance& m : gameMonsters) {
+                                    if (!m.script->alive() || m.script->outOfWorld()) continue;
+                                    if (static_cast<int>(std::floor(m.x / sk::kTileScale)) != tx) continue;
+                                    if (static_cast<int>(std::floor(m.y / sk::kTileScale)) != ty) continue;
+                                    aimTarget = &m;
+                                    break;
+                                }
+                            }
                         }
                         rayX += fwdX * kAutoAimRayStep;
                         rayY += fwdY * kAutoAimRayStep;
@@ -12657,7 +12712,7 @@ int main(int argc, char** argv) {
                 // needed. Dead monsters simply stop appearing here -- no
                 // death animation/pose (M8's own "frame 0/skin 0 only"
                 // simplification).
-                std::vector<sk::PlacedEntity> frameEntities = gameEntities;
+                frameEntities = gameEntities;
                 // M85: hand every live creature its object-ID byte, the
                 // real `actor+0x2d4`. The engine allocates one per actor
                 // and registers the actor in `engine+0x14620[id]`; here
@@ -12870,7 +12925,7 @@ int main(int argc, char** argv) {
                 // sprite-dimension multiply, which is why the sprite has to
                 // be resolved before the quad can be sized.
                 mpAppendAvatar(frameEntities);  // M129: the other player
-                std::vector<sk::SpriteBillboard> frameBillboards;
+                frameBillboards.clear();
                 for (const sk_bindings::SpellProjectile& shot : gameProjectiles) {
                     const sk::Sprite* art = spriteArchive.GetSprite(shot.sprite);
                     if (!art) continue;
@@ -12978,11 +13033,13 @@ int main(int argc, char** argv) {
                 // drawGameplayFrame is only drawing. The frame lock runs
                 // through this test too: a setting the lock overrode must
                 // not draw here at the rate it was overridden from.
-                gameplayFrames.Push(gameCamera, frameEntities, frameBillboards);
                 tickWasGameplay = true;
                 gpuUnderStale = true;  // M129: a new tick, a new software frame under the HUD
-                if (LockedFrameRate(pcSettings.settings().frameRate()) != sk::kFrameRateOriginal)
+                if (LockedFrameRate(pcSettings.settings().frameRate()) != sk::kFrameRateOriginal) {
+                    gameplayFrames.PushSwapping(gameCamera, frameEntities, frameBillboards);
                     return;
+                }
+                if (gameplayFrames.ready()) gameplayFrames.Reset();
                 drawGameplayFrame(gameCamera, frameEntities, frameBillboards);
                 return;
             }

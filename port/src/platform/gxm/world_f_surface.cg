@@ -1,3 +1,7 @@
+#ifdef SK_VITA_GXM_SMOOTH_HAZE
+#include "smooth_haze.cginc"
+#endif
+
 // The world pass: tile.x is the pack's slot+hue code (see world_f.cg),
 // tile.y the detail step, shading the light and fog rungs. This pass only
 // ever draws kind-0 surfaces, so it declares no batch uniforms.

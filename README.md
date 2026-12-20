@@ -53,10 +53,7 @@ them, and `ux0:data/shadowkey/` itself is created on the first launch.
 Without the data the game says where it looked: the log line
 `shadowkey-port: no game data found` prints the path it wanted.
 
-The Vita build caps its frames at **17** by default — the **Frame Rate**
-row's other choice is **20** — rates the device holds steadily under the
-original 25 fps pacing. Every row the page offers is listed under **Port
-Settings** below.
+The Vita build draws each simulation tick directly at **25 FPS**.
 
 ### Controls
 
@@ -88,10 +85,6 @@ menu and the in-game menu, in the order it lists them:
   you simply see more to each side. The compass banner stays centred, the
   vitals move to the left edge and a weapon to the right; menus keep their
   original shape.
-- **Frame Rate** — how often the 3D view is drawn: **17** (the default,
-  a rate the device holds steadily) or **20** for a smoother view. The
-  simulation always ticks at the game's own 25 Hz, so this is pacing only
-  and never changes how the game plays.
 - **Minimap** — ON/OFF: the port's corner map at the screen's left edge,
   On by default; Off leaves the full map at **Select** as the only one.
 - **Auto Center** — ON/OFF: the camera's pitch eases back to level on its

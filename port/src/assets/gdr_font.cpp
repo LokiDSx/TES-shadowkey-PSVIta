@@ -542,8 +542,8 @@ bool GdrFont::Load(const std::string& path, const std::string& typefaceName) {
             for (char32_t ch : th.name) {
                 ascii.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
             }
-            std::printf("  '%s' flags 0x%02x (%zu bitmap(s))", ascii.c_str(), th.flags,
-                        th.bitmaps.size());
+            std::printf("  '%s' flags 0x%02x (%lu bitmap(s))", ascii.c_str(), th.flags,
+                        static_cast<unsigned long>(th.bitmaps.size()));
             // M132: and each one's style -- what Symbian's nearest-font
             // match has to go on when the name asked for is not there.
             for (const auto& ref : th.bitmaps) {
@@ -569,8 +569,8 @@ bool GdrFont::Load(const std::string& path, const std::string& typefaceName) {
     glyphs_ = std::move(glyphIt->second);
     loaded_ = true;
 
-    std::printf("GdrFont: loaded '%s' from %s (%zu glyphs, cell height %d)\n", typefaceName.c_str(),
-                path.c_str(), glyphs_.size(), cellHeight_);
+    std::printf("GdrFont: loaded '%s' from %s (%lu glyphs, cell height %d)\n", typefaceName.c_str(),
+                path.c_str(), static_cast<unsigned long>(glyphs_.size()), cellHeight_);
     return true;
 }
 

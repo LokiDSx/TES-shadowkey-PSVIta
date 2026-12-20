@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "assets/string_table.h"
+#include "engine/adaptive_fog.h"
 #include "engine/frame_interpolation.h"
 #include "engine/gamepad_map.h"
 #include "engine/input_state.h"
@@ -951,6 +952,57 @@ int main(int argc, char** argv) {
         frames.Push(a, ents, bbs);
         frames.Build(0.5f, cam, outE, outB);
         Check(Near(cam.x, 1000), "and the next tick starts fresh");
+    }
+    {
+        sk::FrameInterpolator frames;
+        sk::Camera cam;
+        std::vector<sk::PlacedEntity> entities(1), outE;
+        std::vector<sk::SpriteBillboard> billboards(1), outB;
+        const auto* firstEntities = entities.data();
+        const auto* firstBillboards = billboards.data();
+        for (int tick = 0; tick < 3; ++tick) {
+            entities.resize(1);
+            entities.front().interpKey = 1;
+            entities.front().x = 20.0f * tick;
+            billboards.resize(1);
+            billboards.front().interpKey = 2;
+            billboards.front().x = 40.0f * tick;
+            frames.PushSwapping(cam, entities, billboards);
+        }
+        Check(entities.data() == firstEntities && billboards.data() == firstBillboards,
+              "the producer gets both spare buffers back after the third tick");
+        frames.Build(0.5f, cam, outE, outB);
+        Check(outE.size() == 1 && outB.size() == 1 &&
+                  Near(outE.front().x, 30) && Near(outB.front().x, 60),
+              "exchanging tick buffers preserves both interpolation snapshots");
+    }
+
+    std::printf("\n== Adaptive fog ==\n");
+    {
+        sk::AdaptiveFog fog;
+        long long now = 0;
+        auto frame = [&](long long dt) {
+            now += dt;
+            return fog.Update(0, 19.0f, 19.5f, now);
+        };
+        Check(frame(0) == 0, "zero is a valid starting density");
+        for (int i = 0; i < 180; ++i) frame(50);
+        const int beforeHitch = frame(50);
+        const int hitch = frame(100);
+        const int afterHitch = frame(50);
+        Check(beforeHitch == 0 && hitch == 0 && afterHitch == 0,
+              "one hitch between 50 ms frames leaves fog density unchanged");
+
+        int density = 0;
+        for (int i = 0; i < 20; ++i) density = frame(65);
+        Check(density == 25, "sustained slow frames thicken fog by one step");
+        for (int i = 0; i < 80; ++i) density = frame(50);
+        Check(density == 0, "fast frames bring fog back to zero");
+
+        const int afterGap = frame(1000);
+        Check(afterGap == 0 && fog.fps() == 0.0f, "a gap clears timing history");
+        for (int i = 0; i < 100; ++i) density = frame(65);
+        Check(density == 0, "the gap restarts the warmup before fog can thicken");
     }
 
     // ---------------------------------------------------------------

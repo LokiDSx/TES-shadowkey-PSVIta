@@ -20,7 +20,8 @@ std::vector<uint8_t> LoadCompressedZoneFile(const std::string& path) {
     // 4-byte size header + 2-byte zlib header + at least an empty deflate
     // stream + 4-byte Adler-32 trailer.
     if (raw.size() < 10) {
-        std::printf("LoadCompressedZoneFile: %s too short (%zu bytes)\n", path.c_str(), raw.size());
+        std::printf("LoadCompressedZoneFile: %s too short (%lu bytes)\n", path.c_str(),
+                    static_cast<unsigned long>(raw.size()));
         return {};
     }
 

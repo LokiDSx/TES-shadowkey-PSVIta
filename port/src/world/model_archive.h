@@ -110,6 +110,12 @@ struct Model {
     // what lets it skip a placement the whole view frustum misses (see the
     // cull at the top of SubmitModel). Squared so parsing needs no <cmath>.
     float boundsRadiusSq = 0.0f;
+    // The same radius over the local X/Z plane only. Local Y is the model's
+    // up axis, so this is what the model can cover sideways; the 3D radius
+    // above is dominated by height for anything tall (a pine, a door, a
+    // lantern). The Azra range cull is a horizontal test and must use this
+    // one, or tall placements keep their full height as extra range.
+    float boundsRadiusSqXZ = 0.0f;
     // Height in raw world units at 1:1 scale.
     int localHeight() const { return maxLocalY - minLocalY; }
 

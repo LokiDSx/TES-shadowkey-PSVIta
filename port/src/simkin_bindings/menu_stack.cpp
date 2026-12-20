@@ -366,8 +366,9 @@ bool MenuStack::ActuallySaveGame(int slot) {
     }
     out.write(reinterpret_cast<const char*>(bytes.data()),
               static_cast<std::streamsize>(bytes.size()));
-    std::printf("  [MenuStack] saved to slot %d (%s) -- %s, %zu bytes\n", slot, s.timeStr.c_str(),
-                path.c_str(), bytes.size());
+    std::printf("  [MenuStack] saved to slot %d (%s) -- %s, %lu bytes\n", slot,
+                s.timeStr.c_str(), path.c_str(),
+                static_cast<unsigned long>(bytes.size()));
     return true;
 }
 

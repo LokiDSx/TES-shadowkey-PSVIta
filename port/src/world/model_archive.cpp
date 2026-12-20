@@ -55,7 +55,8 @@ bool ModelArchive::Load(const std::string& scriptRoot) {
 
     cache_.clear();
     cache_.resize(count);
-    std::printf("ModelArchive: loaded %u entries, models.huge is %zu bytes\n", count, huge_.size());
+    std::printf("ModelArchive: loaded %u entries, models.huge is %lu bytes\n", count,
+                static_cast<unsigned long>(huge_.size()));
     return true;
 }
 
@@ -156,14 +157,18 @@ bool ParseModelResourceImpl(const uint8_t* blob, size_t size, Model& out, size_t
     // frame -- see Model::boundsRadiusSq and the cull in SubmitModel.
     {
         float radiusSq = 0.0f;
+        float radiusSqXZ = 0.0f;
         for (const ModelVertex& v : out.vertices) {
             const float x = static_cast<float>(v.x);
             const float y = static_cast<float>(v.y);
             const float z = static_cast<float>(v.z);
             const float d = x * x + y * y + z * z;
             if (d > radiusSq) radiusSq = d;
+            const float dxz = x * x + z * z;
+            if (dxz > radiusSqXZ) radiusSqXZ = dxz;
         }
         out.boundsRadiusSq = radiusSq;
+        out.boundsRadiusSqXZ = radiusSqXZ;
     }
 
     // Frame 0's vertical extent (see Model::minLocalY).

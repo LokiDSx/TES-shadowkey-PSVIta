@@ -110,8 +110,9 @@ bool ProductDatabase::Load(const std::string& scriptRoot) {
     }
 
     m_Loaded = r.ok() && static_cast<int>(m_Records.size()) == count;
-    std::printf("ProductDatabase: %d products, version %d (%zu of %zu bytes consumed)\n",
-                static_cast<int>(m_Records.size()), m_Version, r.offset(), blob.size());
+    std::printf("ProductDatabase: %d products, version %d (%lu of %lu bytes consumed)\n",
+                static_cast<int>(m_Records.size()), m_Version,
+                static_cast<unsigned long>(r.offset()), static_cast<unsigned long>(blob.size()));
     return m_Loaded;
 }
 

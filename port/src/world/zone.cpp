@@ -186,8 +186,8 @@ bool Zone::Load(const std::string& scriptRoot, const std::string& zoneName) {
     // and carries on the same way.
     zfgData_ = LoadCompressedZoneFile(base + ".zfg");
     if (!hasFog()) {
-        std::printf("Zone: %s.zfg missing/short (%zu bytes) -- no fog\n", zoneName.c_str(),
-                     zfgData_.size());
+        std::printf("Zone: %s.zfg missing/short (%lu bytes) -- no fog\n", zoneName.c_str(),
+                     static_cast<unsigned long>(zfgData_.size()));
     }
 
     // --- .zsk: the zone's skybox mesh (M70), see zone.h's SkyMesh()
@@ -296,9 +296,10 @@ bool Zone::Load(const std::string& scriptRoot, const std::string& zoneName) {
 
     std::printf(
         "Zone: loaded %s -- %dx%d tiles, %u zcp entries, %u surfaces, player start (%d,%d), "
-        "%zu placed entities, %zu named regions\n",
+        "%lu placed entities, %lu named regions\n",
         zoneName.c_str(), width_, height_, zcpCount, surCount, playerStartX >> 8, playerStartY >> 8,
-        entities_.size(), regions_.size());
+        static_cast<unsigned long>(entities_.size()),
+        static_cast<unsigned long>(regions_.size()));
     name_ = zoneName;
     return true;
 }
