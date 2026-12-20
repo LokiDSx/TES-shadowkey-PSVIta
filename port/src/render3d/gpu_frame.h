@@ -48,6 +48,7 @@ struct GpuVertex {
     // Surface triangles: textureIndex | hueGroup << 8 | detailMask << 16.
     // Unused (0) for the other kinds.
     uint32_t params = 0;
+    float visibility = 1.0f;
 };
 
 struct GpuBatch {
@@ -63,6 +64,7 @@ struct GpuBatch {
     const Sprite* sprite = nullptr;
     int blendMode = 0;  // 1 = blended at `blendLevel` quarters (1..3)
     int blendLevel = 0;
+    bool hasPartialVisibility = false;
 };
 
 struct GpuModelSpan {

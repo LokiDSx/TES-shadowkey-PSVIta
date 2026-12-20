@@ -814,6 +814,7 @@ struct DoorInstance {
     // M38: the two ways a zone trigger identifies the entity it guards --
     // its entities.txt typeId and its .ent placement name. crypt1.s's five
     // trapped doors are matched purely by name.
+    bool isDoor = false;  // Also hosts category-1 scripted usable objects.
     int typeId = -1;
     std::string name;
     // Post-M120: raw placement channels for the level-state record.
@@ -8882,6 +8883,7 @@ int main(int argc, char** argv) {
                             inst.y = static_cast<float>(e.y);
                             inst.z = static_cast<float>(e.z);
                             inst.modelArchiveIndex = desc->modelArchiveIndex;
+                            inst.isDoor = desc->category == 11 || trappedDoor;
                             inst.typeId = e.typeId;   // M38: zone-trigger identity
                             inst.name = e.name;
                             inst.rotARaw = e.rotARaw;  // post-M120
@@ -9133,6 +9135,7 @@ int main(int argc, char** argv) {
                     prop.rotA = PlacementRotRadians(e.rotARaw);
                     prop.rotB = PlacementRotRadians(e.rotBRaw);
                     prop.scale = PlacementScale(e.scaleRaw);
+                    prop.isDoor = desc->category == 11;
                     gameEntities.push_back(prop);
                     // M140: a category-10 placement is the trap class, not
                     // scenery: its script runs (`SetTrapType`/`SetActive`)
@@ -12883,6 +12886,7 @@ int main(int argc, char** argv) {
                     door.rotB = d.rotB;
                     door.scale = d.scale;
                     door.interpKey = reinterpret_cast<uintptr_t>(d.script.get());  // M119
+                    door.isDoor = d.isDoor;
                     frameEntities.push_back(door);
                 }
                 // M19: still-in-world pickups -- gamePickups shrinks as

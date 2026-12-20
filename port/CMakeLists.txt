@@ -559,6 +559,7 @@ if(VITA)
     endif()
     if(SK_VITA_VARIANT STREQUAL "gxm-hd-fast-lut-opaque")
       target_compile_definitions(shadowkey_port PRIVATE SK_VITA_GXM_OPAQUE_MODELS)
+      target_compile_definitions(sk_render3d PRIVATE SK_VITA_GXM_OPAQUE_MODELS)
       # The probe pass and the GPU frame drawn for the same tick then share
       # one FramePreparation: the raw 140-degree raycast is marched once
       # instead of twice, and the probe reuses the world's faces, camera-space

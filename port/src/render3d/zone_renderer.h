@@ -195,6 +195,7 @@
 
 #include <array>
 #include <memory>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -262,6 +263,7 @@ struct PlacedEntity {
     // 0 means "never moves" (a static prop) and is drawn where it stands.
     uint64_t interpKey = 0;
     bool bypassGroundRange = false;  // In-flight models, such as arrows.
+    bool isDoor = false;
 };
 
 // ---- M79: the sprite billboard, `FUN_1008b25c` + `FUN_1004f91c` ----
@@ -865,6 +867,9 @@ private:
     // the probe pass reach it through the pointers SubmitModel already
     // takes -- the probe reads what the record filled for the same serial.
     mutable std::vector<std::vector<ModelViewPosition>> m_ModelPositions;
+    mutable std::unordered_map<int, float> m_VisibilityModelRadii;
+    mutable const ModelArchive* m_VisibilityModelArchive = nullptr;
+    mutable unsigned long long m_VisibilityModelZoneSerial = 0;
     mutable uint64_t m_ModelFillSerial = 0;
     mutable std::vector<GpuFrame> m_GpuWorkerFrames;
     mutable const Zone* m_GpuWorkerZone = nullptr;

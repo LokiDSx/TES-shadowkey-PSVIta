@@ -551,6 +551,7 @@ struct ProjectedVertex {
     // Interpolated affinely in screen space, exactly like `light`.
     float fog = 0;
     float depthWorld = 0;  // view-forward distance, raw world units
+    float visibility = 1.0f;
 #ifdef SK_VITA_GXM_VS_TRANSFORM
     // The vertex-shader projection spike: view-space right/up, filled
     // instead of sx/sy when the sink feeds a GpuFrame (TriangleSink::
@@ -1477,7 +1478,8 @@ public:
 
     void ModelTriangle(const ProjectedVertex& a, const ProjectedVertex& b,
                        const ProjectedVertex& c, const Model& model, int skinIndex, bool asSkybox,
-                       uint8_t* objectIds, uint8_t objectId, int flashLevel, const Zone* zone) {
+                       uint8_t* objectIds, uint8_t objectId, int flashLevel, const Zone* zone,
+                       bool partialVisibility) {
 #ifdef SK_VITA_CPU_MODEL_CACHE
         // Keep the direct path free of an extra bounding-box pass.
         if (!gpu_ && recording_ && cacheModelProjection_ &&
@@ -1509,7 +1511,8 @@ public:
                 return;
             }
             GpuBatch& batch = GpuBatchFor(asSkybox ? GpuBatch::Kind::Sky : GpuBatch::Kind::Model,
-                                          &model, skinIndex, asSkybox ? -1 : flashLevel);
+                                         &model, skinIndex, asSkybox ? -1 : flashLevel,
+                                         partialVisibility);
             GpuEmit(batch, a, 0);
             GpuEmit(batch, b, 0);
             GpuEmit(batch, c, 0);
@@ -1627,11 +1630,13 @@ private:
     // it draws with the same state, else a new one. Surfaces carry their
     // texture, hue and detail mask per vertex, so every run of them is one
     // batch whatever they are textured with.
-    GpuBatch& GpuBatchFor(GpuBatch::Kind kind, const Model* model, int skinIndex, int flashLevel) {
+    GpuBatch& GpuBatchFor(GpuBatch::Kind kind, const Model* model, int skinIndex, int flashLevel,
+                          bool partial = false) {
         if (!gpu_->batches.empty()) {
             GpuBatch& last = gpu_->batches.back();
             if (last.kind == kind && last.model == model && last.skinIndex == skinIndex &&
-                last.flashLevel == flashLevel && kind != GpuBatch::Kind::Billboard) {
+                last.flashLevel == flashLevel && last.hasPartialVisibility == partial &&
+                kind != GpuBatch::Kind::Billboard) {
                 return last;
             }
         }
@@ -1641,6 +1646,7 @@ private:
         batch.model = model;
         batch.skinIndex = skinIndex;
         batch.flashLevel = flashLevel;
+        batch.hasPartialVisibility = partial;
         gpu_->batches.push_back(batch);
         return gpu_->batches.back();
     }
@@ -1665,6 +1671,7 @@ private:
 #endif
         v.light = p.light;
         v.fog = p.fog;
+        v.visibility = p.visibility;
         v.params = params;
         gpu_->vertices.push_back(v);
         ++batch.vertexCount;
@@ -1730,7 +1737,8 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                   // refills every vertex rather than trusting one another
                   // frame filled.
                   uint64_t fillSerial = ~uint64_t{0},
-                  ZoneRenderer::RecordPhases* ph = nullptr, float fogMix = 1.0f) {
+                  ZoneRenderer::RecordPhases* ph = nullptr, float fogMix = 1.0f,
+                  float visibility = 1.0f, float visibilityRadius = 0.0f) {
     // Chunk-phase instrumentation: `modelBody` times the face loop after
     // the placement matrix. Null `ph` -- every non-chunk caller -- skips
     // the clocks entirely.
@@ -1902,13 +1910,26 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         out.light = static_cast<float>(kMaxLightLevel);
         return out;
     };
+    const bool partialVisibility = visibility < 1.0f || visibilityRadius > 0.0f;
     const auto project = [&](const ViewVertex& in) {
         ProjectedVertex out;
         out.invW = 1.0f / in.forward;
         out.depthWorld = in.forward * kTileScale;
         out.light = in.light;
         out.fog = FogScalar(out.depthWorld, fogPercent);
-        if (fogMix < 1.0f) out.fog += (65535.0f - out.fog) * (1.0f - fogMix);
+        out.visibility = visibility;
+        if (visibilityRadius > 0.0f) {
+            const float distanceSq = in.right * in.right + in.up * in.up +
+                                     in.forward * in.forward;
+            const float inner = 0.8f * visibilityRadius;
+            if (distanceSq > inner * inner) {
+                const float t = std::clamp((visibilityRadius - std::sqrt(distanceSq)) /
+                                           (visibilityRadius - inner), 0.0f, 1.0f);
+                out.visibility *= t * t * (3.0f - 2.0f * t);
+            }
+        }
+        const float mix = std::min(fogMix, out.visibility);
+        if (mix < 1.0f) out.fog += (65535.0f - out.fog) * (1.0f - mix);
 #ifdef SK_VITA_GXM_VS_TRANSFORM
         if (sink.gpuViewSpace()) {
             // The vertex shader maps to the screen; u/v stay raw texel
@@ -2037,7 +2058,8 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                 }
                 countEmit(triangle[0], triangle[1], triangle[2]);
                 sink.ModelTriangle(triangle[0], triangle[1], triangle[2], model, skinIndex,
-                                   asSkybox, objectIds, objectId, flashLevel, &zone);
+                                   asSkybox, objectIds, objectId, flashLevel, &zone,
+                                   partialVisibility);
                 continue;
             }
             if (!va.ready && !vb.ready && !vc.ready) continue;
@@ -2085,7 +2107,8 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                 countEmit(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2]);
                 if (probeFace) probeT2 = PhClock::now();
                 sink.ModelTriangle(cachedTriangle[0], cachedTriangle[1], cachedTriangle[2], model,
-                                   skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone);
+                                   skinIndex, asSkybox, objectIds, objectId, flashLevel, &zone,
+                                   partialVisibility);
                 if (probeFace) {
                     ph->probeHead += probeMs(probeT1, probeT0);
                     ph->probeCount += probeMs(probeT2, probeT1);
@@ -2140,7 +2163,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
             const PhClock::time_point probeT3 =
                 probeFace ? PhClock::now() : PhClock::time_point{};
             sink.ModelTriangle(pvc[0], pvc[i], pvc[i + 1], model, skinIndex, asSkybox, objectIds,
-                               objectId, flashLevel, &zone);
+                               objectId, flashLevel, &zone, partialVisibility);
             if (probeFace) {
                 ph->probeCount += probeMs(probeT3, probeT2);
                 ph->probeEmit += probeMs(PhClock::now(), probeT3);
@@ -2631,6 +2654,25 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     float modelRangeTiles = 10.0f * kDrawDistanceScale;
     const float fogOpaqueTiles = FogOpaqueTiles(fogPercent);
     if (fogPercent > 100) modelRangeTiles = std::min(modelRangeTiles, fogOpaqueTiles);
+    const bool sphericalVisibility =
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        gpuFrame && !objectProbes;
+#else
+        false;
+#endif
+    // Fog off has no opaque distance. Keep Azra's configured range on
+    // that path and use a finite radius elsewhere.
+    const float visibilityRadius = fogPercent > 0
+        ? fogOpaqueTiles : (limitModelDistance ? modelRangeTiles : 32.0f);
+    auto placementDistanceSq = [&](const PlacedEntity& e) {
+        const float dx = e.x / kTileScale - camX;
+        const float dy = e.y / kTileScale - camY;
+        const float dz = (e.z + kEntityDrawZOffset) / kTileScale - camZ;
+        return dx * dx + dy * dy + dz * dz;
+    };
+    auto placementRadius = [](const PlacedEntity& e, float localRadius) {
+        return localRadius * std::fabs(e.scale) / kTileScale;
+    };
     float cosYaw = std::cos(camera.yaw), sinYaw = std::sin(camera.yaw);
     float cosPitch = std::cos(camera.pitch), sinPitch = std::sin(camera.pitch);
     // forward = (cosYaw, sinYaw, 0); right = (sinYaw, -cosYaw, 0); up = (0,0,1)
@@ -2656,9 +2698,32 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     std::vector<const Model*> localModels;
     auto& resolvedModels = record ? record->entityModels : localModels;
     if (!reuse && models) {
-        resolvedModels.resize(entities.size());
+        resolvedModels.assign(entities.size(), nullptr);
+        if (sphericalVisibility && (m_VisibilityModelArchive != models ||
+                                    m_VisibilityModelZoneSerial != zoneSerial)) {
+            m_VisibilityModelRadii.clear();
+            m_VisibilityModelArchive = models;
+            m_VisibilityModelZoneSerial = zoneSerial;
+        }
         for (size_t i = 0; i < entities.size(); ++i) {
-            resolvedModels[i] = models->GetModel(entities[i].modelArchiveIndex);
+            const PlacedEntity& e = entities[i];
+            // Keep the shared preparation populated for ID-probe geometry.
+            if (sphericalVisibility && (!record || (e.objectId & 0xff) == 0)) {
+                const auto radius = m_VisibilityModelRadii.find(e.modelArchiveIndex);
+                // Every local vertex component fits in int16_t. Use the
+                // full representable cube until the archive gives us its bound.
+                constexpr float kUnknownRadius = 56756.0f;
+                const float localRadius = radius == m_VisibilityModelRadii.end()
+                    ? kUnknownRadius : radius->second;
+                const float preload = 1.15f * visibilityRadius + placementRadius(e, localRadius);
+                if (placementDistanceSq(e) > preload * preload) continue;
+            }
+            const Model* model = models->GetModel(e.modelArchiveIndex);
+            resolvedModels[i] = model;
+            if (sphericalVisibility && model) {
+                auto result = m_VisibilityModelRadii.try_emplace(e.modelArchiveIndex, 0.0f);
+                if (result.second) result.first->second = std::sqrt(model->boundsRadiusSq);
+            }
         }
     }
 
@@ -2711,6 +2776,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             for (size_t i = 0; i < entityModels.size(); ++i) {
                 const PlacedEntity& entity = entities[i];
                 const Model* model = entityModels[i];
+                if (sphericalVisibility && entities[i].isDoor) continue;
                 if (!model) continue;
                 // Fern, foxglove, pine and Dark Forest scenery trees.
                 const bool sceneryFoliage = !entity.interpKey && !entity.objectId &&
@@ -2777,6 +2843,29 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // toward the opaque ceiling so it emerges from the haze instead of
     // popping in by tile-shaped sections.
     std::vector<float> entityFade;
+    struct SphereVisibility {
+        bool outside = false;
+        bool fullyInside = true;
+    };
+    std::vector<SphereVisibility> entitySpheres;
+    if (sphericalVisibility && haveEntityModels) entitySpheres.resize(entities.size());
+    auto overlapsVisibleTile = [&](const PlacedEntity& e, float radius) {
+        if (entityTileMask.empty()) return true;
+        const float cx = e.x / kTileScale, cy = e.y / kTileScale;
+        const int x0 = std::max(0, static_cast<int>(std::floor(cx - radius)));
+        const int x1 = std::min(zone.width() - 1, static_cast<int>(std::floor(cx + radius)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(cy - radius)));
+        const int y1 = std::min(zone.height() - 1, static_cast<int>(std::floor(cy + radius)));
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                if (!entityTileMask[static_cast<size_t>(y) * zone.width() + x]) continue;
+                const float dx = cx - std::clamp(cx, float(x), float(x + 1));
+                const float dy = cy - std::clamp(cy, float(y), float(y + 1));
+                if (dx * dx + dy * dy <= radius * radius) return true;
+            }
+        }
+        return false;
+    };
     if (gpuFrame && !objectProbes && haveEntityModels) {
         constexpr float kFadeSeconds = 0.45f;
         const RenderClock::time_point fadeNow = RenderClock::now();
@@ -2824,7 +2913,23 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             const PlacedEntity& e = entities[i];
             const Model* m = entityModels[i];
             bool drawable = m != nullptr;
-            if (drawable && !entityTileMask.empty()) {
+            if (drawable && sphericalVisibility) {
+                const float radius = placementRadius(e, std::sqrt(m->boundsRadiusSq));
+                const float distanceSq = placementDistanceSq(e);
+                const float outer = visibilityRadius + radius;
+                const float inner = 0.8f * visibilityRadius - radius;
+                entitySpheres[i] = {distanceSq > outer * outer,
+                                    inner >= 0.0f && distanceSq <= inner * inner};
+                if (e.isDoor) {
+                    g_entityFade[i] = 1.0f;
+                    continue;
+                }
+                const float tileRadius = (e.rotA != 0.0f || e.rotB != 0.0f) ? radius :
+                    placementRadius(e, std::sqrt(m->boundsRadiusSqXZ));
+                const bool terrainVisible = rangeStatus.empty() || rangeStatus[i] != SkipModel;
+                drawable = !entitySpheres[i].outside && terrainVisible &&
+                           overlapsVisibleTile(e, tileRadius);
+            } else if (drawable && !entityTileMask.empty()) {
                 const int tx = static_cast<int>(std::floor(e.x / kTileScale));
                 const int ty = static_cast<int>(std::floor(e.y / kTileScale));
                 if (tx < 0 || ty < 0 || tx >= zone.width() || ty >= zone.height() ||
@@ -2832,7 +2937,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                                     static_cast<size_t>(tx)])
                     drawable = false;
             }
-            if (drawable && limitModelDistance) {
+            if (drawable && !sphericalVisibility && limitModelDistance) {
                 const float dx = e.x / kTileScale - camX;
                 const float dy = e.y / kTileScale - camY;
                 const float distanceSq = dx * dx + dy * dy;
@@ -3062,15 +3167,17 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         if (haveEntityModels) {
             for (size_t entityIndex = entityBegin; entityIndex < entityEnd; ++entityIndex) {
                 const RangeStatus range = rangeStatus.empty() ? WithinRange : rangeStatus[entityIndex];
-                if (range == SkipModel) continue;
+                if (!sphericalVisibility && range == SkipModel) continue;
                 const PlacedEntity& pe = entities[entityIndex];
                 const Model* model = entityModels[entityIndex];
                 if (!model) continue;
+                const bool sphericalModel = sphericalVisibility;
+                if (sphericalModel && entitySpheres[entityIndex].outside) continue;
                 float placementFade = 1.0f;
                 if (!entityFade.empty()) {
                     placementFade = entityFade[entityIndex];
                     if (placementFade <= 0.0f) continue;
-                    if (!entityTileMask.empty()) {
+                    if (!sphericalVisibility && !entityTileMask.empty()) {
                         const int etx = static_cast<int>(std::floor(pe.x / kTileScale));
                         const int ety = static_cast<int>(std::floor(pe.y / kTileScale));
                         if (etx < 0 || ety < 0 || etx >= zone.width() || ety >= zone.height() ||
@@ -3101,7 +3208,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 // panel, tall along its up axis).
                 float baseTileX = pe.x / kTileScale;
                 float baseTileY = pe.y / kTileScale;
-                if (limitModelDistance) {
+                if (!sphericalVisibility && limitModelDistance) {
                     // 10 tiles, down from 16: a typical model out at 16 is
                     // a ~2 px dot the size cull drops anyway, while the
                     // models pass is the record's model body -- the frame's
@@ -3125,7 +3232,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     }
                 }
                 float boundaryFade = 1.0f;
-                if (limitModelDistance) {
+                if (!sphericalVisibility && limitModelDistance) {
                     const float bdx = baseTileX - camX;
                     const float bdy = baseTileY - camY;
                     const float distTiles = std::sqrt(bdx * bdx + bdy * bdy);
@@ -3163,9 +3270,12 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             backbufferPtr ? m_ObjectIds.data() : nullptr,
                             static_cast<uint8_t>(pe.objectId & 0xFF),
                             pe.flashLevel, fogPercent, probeFrustum ? &*probeFrustum : nullptr,
-                            screenSizeCull,
+                            screenSizeCull && !(sphericalModel && pe.isDoor),
                             record ? slot : nullptr, reuse ? slot : nullptr,
-                            m_ModelFillSerial, ph, placementFade * boundaryFade);
+                            m_ModelFillSerial, ph, placementFade * boundaryFade,
+                            sphericalModel ? placementFade : 1.0f,
+                            sphericalModel && !entitySpheres[entityIndex].fullyInside
+                                ? visibilityRadius : 0.0f);
                 if (range == AuditModel)
                     auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {
@@ -3335,6 +3445,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     if (last && last->kind == merged.kind && last->model == merged.model &&
                         last->skinIndex == merged.skinIndex &&
                         last->flashLevel == merged.flashLevel &&
+                        last->hasPartialVisibility == merged.hasPartialVisibility &&
                         merged.kind != GpuBatch::Kind::Billboard &&
                         (!partsMode || gpuFrame->batchSourcePart.back() == i)) {
                         last->vertexCount += merged.vertexCount;

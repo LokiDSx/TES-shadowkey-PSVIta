@@ -16,6 +16,8 @@
 #include <numeric>
 #include <set>
 #include <tuple>
+#include <thread>
+#include <string_view>
 
 namespace {
 namespace fs = std::filesystem;
@@ -111,6 +113,40 @@ std::vector<Anchor> Route(const sk::Zone& zone, std::ostream& out) {
     return anchors;
 }
 
+enum class RouteMode { Standard, Game01, Sweep };
+
+std::vector<Anchor> TwiliteRoute(const sk::Zone& zone, RouteMode mode) {
+    std::vector<Anchor> anchors;
+    auto append = [&](float x, const char* label) {
+        sk::Camera camera{};
+        camera.x = x;
+        camera.y = 15940.0f;
+        camera.z = zone.FloorHeightAt(camera.x, camera.y) + sk::kEyeHeightOffset;
+        anchors.push_back({camera, label});
+    };
+    append(810.0f, "game01");
+    if (mode == RouteMode::Sweep) {
+        for (float x = 810.0f + sk::kTileScale; x < 44 * sk::kTileScale; x += sk::kTileScale)
+            append(x, "sweep");
+        append(44 * sk::kTileScale, "sweep");
+    }
+    return anchors;
+}
+
+template <class Vertex>
+auto Visibility(const Vertex& v, int) -> decltype(v.visibility) { return v.visibility; }
+
+template <class Vertex>
+float Visibility(const Vertex&, long) { return -1.0f; }
+
+template <class Entity>
+auto MarkDoor(Entity& entity, bool door, int) -> decltype(entity.isDoor = door, void()) {
+    entity.isDoor = door;
+}
+
+template <class Entity>
+void MarkDoor(Entity&, bool, long) {}
+
 struct Point { double x, y; };
 
 double ProjectedArea(const sk::GpuVertex* vertices) {
@@ -194,13 +230,14 @@ void WriteStats(std::ostream& out, const Stats& stats) {
 }
 
 bool Profile(const std::string& root, const std::string& name, sk::ModelArchive& models,
-             const sk::EntityTypeTable& types, std::ostream& out) {
+             const sk::EntityTypeTable& types, std::ostream& out, RouteMode mode) {
     sk::Zone zone;
     if (!zone.Load(root, name)) {
         out << "LEVEL\t" << name << "\terror\tzone_load\n";
         return false;
     }
-    const auto anchors = Route(zone, out);
+    const bool diagnostic = mode != RouteMode::Standard;
+    const auto anchors = diagnostic ? TwiliteRoute(zone, mode) : Route(zone, out);
     if (anchors.empty()) {
         out << "LEVEL\t" << name << "\terror\tno_camera_anchors\n";
         return false;
@@ -228,6 +265,7 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
         placed.rotA = Radians(e.rotARaw);
         placed.rotB = Radians(e.rotBRaw);
         placed.scale = e.scaleRaw ? e.scaleRaw / 256.0f : 1.0f;
+        if (diagnostic) MarkDoor(placed, type->category == 11, 0);
         entities.push_back(placed);
         objects.push_back({i, e.typeId, Clean(type->name), {}});
     }
@@ -236,11 +274,50 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
     sk::GpuFrame frame;
     std::vector<sk::GpuModelSpan> spans;
     frame.modelSpans = &spans;
+    struct Target {
+        const char* label;
+        float x, y;
+        size_t index = 0;
+        float error = 0.125f;
+    };
+    std::array<Target, 3> targets{{
+        {"torch_south", 30.5f, 60.03f}, {"torch_north", 30.5f, 64.97f},
+        {"4a_left", 0.0f, 0.0f},
+    }};
+    for (auto& target : targets) target.index = entities.size();
+    if (diagnostic) {
+        for (size_t i = 0; i < entities.size(); ++i) {
+            const auto& placed = entities[i];
+            const auto& source = zone.entities()[objects[i].placement];
+            if (source.name == "4a_left") targets[2].index = i;
+            for (size_t torch = 0; torch < 2; ++torch) {
+                auto& target = targets[torch];
+                const float error = std::hypot(placed.x / sk::kTileScale - target.x,
+                                               placed.y / sk::kTileScale - target.y);
+                if (error < target.error) {
+                    target.index = i;
+                    target.error = error;
+                }
+            }
+        }
+        for (const auto& target : targets) {
+            if (target.index == entities.size()) {
+                out << "LEVEL\t" << name << "\terror\tmissing_target\t" << target.label << '\n';
+                return false;
+            }
+        }
+    }
     size_t pose = 0;
     for (const auto& anchor : anchors) {
-        for (int heading = 0; heading < kHeadings; ++heading) {
+        for (int heading = 0; heading < (diagnostic ? 1 : kHeadings); ++heading) {
             auto camera = anchor.camera;
             camera.yaw += kTurn * heading / kHeadings;
+            if (diagnostic) {
+                for (int warmup = 0; warmup < 5; ++warmup) {
+                    renderer.RenderGpu(frame, kWidth, kHeight, zone, camera, entities, &models);
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+            }
             const auto start = Clock::now();
             renderer.RenderGpu(frame, kWidth, kHeight, zone, camera, entities, &models);
             const double frameMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -287,6 +364,29 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
                 << '\t' << camera.yaw << '\t' << camera.pitch << '\t' << frame.triangleCount()
                 << '\t' << frame.batches.size() << '\t' << modelVertices / 3 << '\t' << modelBatches
                 << '\t' << frameMs << '\n';
+            if (diagnostic) {
+                for (const auto& target : targets) {
+                    const auto& entity = entities[target.index];
+                    const auto& span = spans[target.index];
+                    const float distance = std::hypot(entity.x - camera.x, entity.y - camera.y)
+                                           / sk::kTileScale;
+                    out << "TARGET\t" << name << '\t' << pose << '\t' << target.label
+                        << '\t' << entity.modelArchiveIndex << '\t' << distance << '\t'
+                        << span.vertexCount;
+                    if (span.vertexCount && Visibility(frame.vertices[span.firstVertex], 0) >= 0.0f) {
+                        float minVisibility = 1.0f, maxVisibility = 0.0f;
+                        for (size_t i = span.firstVertex; i < size_t(span.firstVertex) + span.vertexCount; ++i) {
+                            const float visibility = Visibility(frame.vertices[i], 0);
+                            minVisibility = std::min(minVisibility, visibility);
+                            maxVisibility = std::max(maxVisibility, visibility);
+                        }
+                        out << '\t' << minVisibility << '\t' << maxVisibility;
+                    } else {
+                        out << "\t-\t-";
+                    }
+                    out << '\n';
+                }
+            }
             ++pose;
         }
     }
@@ -331,15 +431,20 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
 
 int main(int argc, char** argv) {
     if (argc < 3 || argc > 4) {
-        std::cerr << "Usage: shadowkey_render_autotest GAME_ROOT REPORT.tsv [ZONE]\n";
+        std::cerr << "Usage: shadowkey_render_autotest GAME_ROOT REPORT.tsv [ZONE|--twilite-game01|--twilite-sweep]\n";
         return 2;
     }
     try {
+        const std::string_view option = argc == 4 ? argv[3] : "";
+        RouteMode mode = RouteMode::Standard;
+        if (option == "--twilite-game01") mode = RouteMode::Game01;
+        if (option == "--twilite-sweep") mode = RouteMode::Sweep;
+        const std::string_view requestedZone = mode == RouteMode::Standard ? option : "twilite";
         std::vector<std::string> names;
         for (const auto& entry : fs::directory_iterator(argv[1])) {
             if (entry.is_regular_file() && entry.path().extension() == ".zmp") {
                 const auto name = entry.path().stem().string();
-                if (argc == 3 || name == argv[3]) names.push_back(name);
+                if (requestedZone.empty() || name == requestedZone) names.push_back(name);
             }
         }
         if (names.empty()) {
@@ -369,8 +474,11 @@ int main(int argc, char** argv) {
             << "#HEADER\tMODEL\tzone\tmodel\ttype_names\tinstances\temitting_instances\tsource_faces"
             << stats << '\n'
             << "#HEADER\tSUMMARY\tpassed\tdiscovered\n";
+        if (mode != RouteMode::Standard)
+            out << "#HEADER\tTARGET\tzone\tpose\ttarget\tmodel\tdistance_tiles\tmodel_vertices"
+                   "\tmin_visibility\tmax_visibility\n";
         size_t passed = 0;
-        for (const auto& name : names) passed += Profile(argv[1], name, models, types, out);
+        for (const auto& name : names) passed += Profile(argv[1], name, models, types, out, mode);
         out << "SUMMARY\t" << passed << '\t' << names.size() << '\n';
         out.close();
         std::cerr << "Levels complete: " << passed << '/' << names.size() << '\n';

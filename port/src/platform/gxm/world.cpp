@@ -103,8 +103,15 @@ struct Program {
 // step (tile.y), and the light and fog rungs.
 struct Vertex {
     float position[2], uvw[3], tile[2], shading[2];
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    float visibility = 1.0f;
+#endif
 };
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+static_assert(sizeof(Vertex) == 10 * sizeof(float), "the pack writes whole floats");
+#else
 static_assert(sizeof(Vertex) == 9 * sizeof(float), "the pack writes whole floats");
+#endif
 constexpr unsigned kDrawVertexLimit = 65535;  // Whole triangles in the U16 draw.
 #ifdef SK_VITA_GXM_INDEXED_WORLD
 constexpr unsigned kPoolBytes = 12 * 1024 * 1024;
@@ -117,7 +124,7 @@ struct VertexCacheEntry {
     const GpuVertex* source = nullptr;
     uint16_t index = 0;
 };
-static_assert(sizeof(GpuVertex) == 8 * sizeof(uint32_t));
+static_assert(sizeof(GpuVertex) == 9 * sizeof(uint32_t));
 
 unsigned VertexCacheSlot(const GpuVertex& v) {
     uint32_t bits[5];
@@ -128,6 +135,9 @@ unsigned VertexCacheSlot(const GpuVertex& v) {
 }
 
 bool SameVertex(const GpuVertex& a, const GpuVertex& b) {
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (a.visibility != b.visibility) return false;
+#endif
     uint32_t lhs[8], rhs[8];
     std::memcpy(lhs, &a, sizeof(lhs));
     std::memcpy(rhs, &b, sizeof(rhs));
@@ -217,6 +227,9 @@ Vertex PackVertex(const GpuVertex& v, float scaleX, float scaleY) {
         {v.uOverW, v.vOverW, v.invW},
         {PackTile(v), float(128-(v.params>>16))},
         {v.light, PackFog(v.fog, SmoothHazeEnabled())}};
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    out.visibility = v.visibility;
+#endif
     return out;
 }
 
@@ -248,6 +261,9 @@ struct VertexPackBatch {
             {v.uOverW, v.vOverW, v.invW},
             {PackTile(v), float(128-(v.params>>16))},
             {v.light, PackFog(v.fog, smoothHaze)}};
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        out.visibility = v.visibility;
+#endif
     }
 
     // The draw loop hands these five to the fragment program as uniforms
@@ -454,6 +470,7 @@ struct State {
         // declares the very same uniform parameters as fp does.
         if (fpNoBlend && fp == fpNoBlend) return &frag.uniforms;
         if (opaqueFp && fp == opaqueFp) return &opaqueFrag.uniforms;
+        if (fadeFp && fp == fadeFp) return &fadeFrag.uniforms;
 #endif
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
         for (const auto& shader : specialized)
@@ -505,6 +522,8 @@ struct State {
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
     Program opaqueFrag;
     SceGxmFragmentProgram* opaqueFp = nullptr;
+    Program fadeFrag;
+    SceGxmFragmentProgram* fadeFp = nullptr;
     bool useOpaque = false;
     bool drawReady = false;
     using OpaqueClock = std::chrono::steady_clock;
@@ -818,11 +837,18 @@ bool Init() {
 #endif
     auto* patcher = vita2d_get_shader_patcher();
     bool ok = s.vert.load("app0:world_v.gxp") && s.frag.load("app0:world_f.gxp");
-    SceGxmVertexAttribute attrs[4]{};
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    const char* names[] = {"position","sampleData","tile","shading","visibility"};
+    const unsigned offsets[] = {0,2,5,7,9};
+    const uint8_t components[] = {2,3,2,2,1};
+#else
     const char* names[] = {"position","sampleData","tile","shading"};
     const unsigned offsets[] = {0,2,5,7};
     const uint8_t components[] = {2,3,2,2};
-    for (int i=0; ok && i<4; ++i) {
+#endif
+    constexpr unsigned attrCount = sizeof(names) / sizeof(names[0]);
+    SceGxmVertexAttribute attrs[attrCount]{};
+    for (unsigned i=0; ok && i<attrCount; ++i) {
         auto* param = sceGxmProgramFindParameterByName(s.vert.data(),names[i]);
         if (!param) { ok=false; break; }
         attrs[i] = {0,static_cast<uint16_t>(offsets[i]*sizeof(float)),SCE_GXM_ATTRIBUTE_FORMAT_F32,
@@ -846,13 +872,23 @@ bool Init() {
     blend.colorDst=SCE_GXM_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
     blend.alphaSrc=SCE_GXM_BLEND_FACTOR_ONE;
     blend.alphaDst=SCE_GXM_BLEND_FACTOR_ZERO;
-    if (!ok || sceGxmShaderPatcherCreateVertexProgram(patcher,s.vert.id,attrs,4,&stream,1,&s.vp)<0 ||
+    if (!ok || sceGxmShaderPatcherCreateVertexProgram(patcher,s.vert.id,attrs,attrCount,&stream,1,&s.vp)<0 ||
         sceGxmShaderPatcherCreateFragmentProgram(patcher,s.frag.id,SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4,
             worldMsaa,&blend,s.vert.data(),&s.fp)<0) {
         std::printf("GXM world shader setup failed\n");
         Shutdown();
         return false;
     }
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (!s.fadeFrag.load("app0:world_f_fade.gxp") ||
+        sceGxmShaderPatcherCreateFragmentProgram(patcher, s.fadeFrag.id,
+            SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, worldMsaa, nullptr, s.vert.data(),
+            &s.fadeFp) < 0) {
+        std::printf("GXM visibility shader setup failed\n");
+        Shutdown();
+        return false;
+    }
+#endif
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
     const bool specialize = !std::ifstream("ux0:/data/shadowkey/no-gxm-shader-specialization").good();
     // Indexed in State::Pass order. Surface, sky, clear, and eligible masked
@@ -1308,6 +1344,8 @@ void Shutdown() {
     }
 #endif
 #ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (state->fadeFp) sceGxmShaderPatcherReleaseFragmentProgram(p,state->fadeFp);
+    if (state->fadeFrag.id) sceGxmShaderPatcherUnregisterProgram(p,state->fadeFrag.id);
     if (state->opaqueFp) sceGxmShaderPatcherReleaseFragmentProgram(p,state->opaqueFp);
     if (state->opaqueFrag.id) sceGxmShaderPatcherUnregisterProgram(p,state->opaqueFrag.id);
     if (state->fpNoBlend) sceGxmShaderPatcherReleaseFragmentProgram(p,state->fpNoBlend);
@@ -1737,7 +1775,8 @@ bool Draw(GpuFrame& frame) {
         const bool model = b.kind == GpuBatch::Kind::Model;
         // Flash rows 0..13, like the fog texture, always return alpha one.
         const bool eligible = model && art[i].opaque && b.flashLevel < 14;
-        const bool opaque = s.useOpaque && eligible;
+        const bool partial = model && b.hasPartialVisibility;
+        const bool opaque = s.useOpaque && eligible && !partial;
 #if defined(SK_VITA_GXM_DRAW_ISOLATION) || defined(SK_VITA_GXM_AUTOTEST) || defined(SK_VITA_GXM_COMBINED_RENDER)
         const bool vegetation = model && b.model && !art[i].opaque &&
                                 b.flashLevel < 14 && IsVegetation(*b.model);
@@ -1784,7 +1823,7 @@ bool Draw(GpuFrame& frame) {
         auto* fp = opaque ? s.opaqueFp
                           : (blendNeeded || !s.fpNoBlend ? s.fp : s.fpNoBlend);
 #ifdef SK_VITA_GXM_SHADER_SPECIALIZATION
-        if (s.useSpecialized) {
+        if (s.useSpecialized && !partial) {
             switch (b.kind) {
             case GpuBatch::Kind::Surface:
                 fp = s.Fragment(State::Pass::Surface);
@@ -1818,6 +1857,7 @@ bool Draw(GpuFrame& frame) {
             }
         }
 #endif
+        if (partial) fp = s.fadeFp;
         if (fp != currentFp) {
             sceGxmSetFragmentProgram(ctx, fp);
             currentFp = fp;

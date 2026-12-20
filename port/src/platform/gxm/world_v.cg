@@ -1,3 +1,13 @@
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+#define VISIBILITY_INPUT , float visibility : TEXCOORD3
+#define VISIBILITY_OUTPUT , out float visibilityOut : TEXCOORD3
+#define PASS_VISIBILITY visibilityOut = visibility;
+#else
+#define VISIBILITY_INPUT
+#define VISIBILITY_OUTPUT
+#define PASS_VISIBILITY
+#endif
+
 #ifdef SK_VITA_GXM_VS_TRANSFORM
 // The vertex-shader projection spike. position carries view space -- right
 // and up -- while uvw carries pre-divided u/v and invW; these six uniforms
@@ -14,9 +24,9 @@ uniform float uFocalX;
 uniform float uFocalY;
 
 void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
-          float2 tile : TEXCOORD1, float2 shading : TEXCOORD2,
+          float2 tile : TEXCOORD1, float2 shading : TEXCOORD2 VISIBILITY_INPUT,
           out float4 clipPosition : POSITION, out float3 uvw : TEXCOORD0,
-          out float2 tileOut : TEXCOORD1, out float2 shadingOut : TEXCOORD2) {
+          out float2 tileOut : TEXCOORD1, out float2 shadingOut : TEXCOORD2 VISIBILITY_OUTPUT) {
     float invW = sampleData.z;
     float sx = uCenterX + position.x * uFocalX * invW;
     float sy = uCenterY - position.y * uFocalY * invW;
@@ -25,6 +35,7 @@ void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
     uvw = sampleData;
     tileOut = tile;
     shadingOut = shading;
+    PASS_VISIBILITY
 }
 #else
 // Pack's projected x/y; the depth is the same invW * 0.018 it used to
@@ -33,12 +44,13 @@ void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
 // through: the atlas slot code with its detail step, and the light and
 // fog rungs.
 void main(float2 position : POSITION, float3 sampleData : TEXCOORD0,
-          float2 tile : TEXCOORD1, float2 shading : TEXCOORD2,
+          float2 tile : TEXCOORD1, float2 shading : TEXCOORD2 VISIBILITY_INPUT,
           out float4 clipPosition : POSITION, out float3 uvw : TEXCOORD0,
-          out float2 tileOut : TEXCOORD1, out float2 shadingOut : TEXCOORD2) {
+          out float2 tileOut : TEXCOORD1, out float2 shadingOut : TEXCOORD2 VISIBILITY_OUTPUT) {
     clipPosition = float4(position, sampleData.z * 0.018, 1.0);
     uvw = sampleData;
     tileOut = tile;
     shadingOut = shading;
+    PASS_VISIBILITY
 }
 #endif
