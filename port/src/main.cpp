@@ -9136,6 +9136,7 @@ int main(int argc, char** argv) {
                     prop.rotB = PlacementRotRadians(e.rotBRaw);
                     prop.scale = PlacementScale(e.scaleRaw);
                     prop.isDoor = desc->category == 11;
+                    prop.doorClosed = prop.isDoor;
                     gameEntities.push_back(prop);
                     // M140: a category-10 placement is the trap class, not
                     // scenery: its script runs (`SetTrapType`/`SetActive`)
@@ -12887,6 +12888,7 @@ int main(int argc, char** argv) {
                     door.scale = d.scale;
                     door.interpKey = reinterpret_cast<uintptr_t>(d.script.get());  // M119
                     door.isDoor = d.isDoor;
+                    door.doorClosed = d.isDoor && !d.script->passable();
                     frameEntities.push_back(door);
                 }
                 // M19: still-in-world pickups -- gamePickups shrinks as

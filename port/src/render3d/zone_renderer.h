@@ -264,6 +264,7 @@ struct PlacedEntity {
     uint64_t interpKey = 0;
     bool bypassGroundRange = false;  // In-flight models, such as arrows.
     bool isDoor = false;
+    bool doorClosed = false;
 };
 
 // ---- M79: the sprite billboard, `FUN_1008b25c` + `FUN_1004f91c` ----

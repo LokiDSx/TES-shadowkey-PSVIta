@@ -17,6 +17,25 @@ The TSV starts with a `#HEADER` schema for each row type. Each map reports its l
 
 `host_submit_model_sum_ms` adds host elapsed time around the model submission step on the renderer's worker threads. It includes work on models that emit zero triangles. Workers may overlap. Host wall time and model timing vary between runs. The other fields are reproducible for a given build and data set. These runs use authored placements and animation frame zero, without loading a save, running scripts or evolving doors, enemies, or spawned effects. Actual Vita GPU timing and texture upload costs require a device run.
 
+## Twilite door regression
+
+```sh
+cmake -S port/tools/render-autotest -B /tmp/sk-door-autotest -DCMAKE_BUILD_TYPE=Release \
+  -DSK_RENDER_AUTOTEST_SPHERICAL_VISIBILITY=ON
+cmake --build /tmp/sk-door-autotest -j 6
+/tmp/sk-door-autotest/shadowkey_render_autotest ../Data/shadowkey/game /tmp/twilite-closed.tsv --twilite-door-closed
+/tmp/sk-door-autotest/shadowkey_render_autotest ../Data/shadowkey/game /tmp/twilite-open.tsv --twilite-door-open
+```
+
+The two modes render authored placements in Twilite from fixed camera poses
+on both sides of `4a_left`. The open mode applies the quest script's quarter
+turn to that door. With spherical visibility enabled, the `DOOR_CHECK` rows
+record whether the expected models emitted vertices or covered a positive
+area in the viewport. Any failed check produces a nonzero exit status.
+
+Coverage measures viewport-clipped geometry submitted to GXM. The host test
+does not measure final pixels after the hardware depth test and texture
+cutout, or load a save and run the door script.
 ## Vita gameplay build
 
 Install `shadowkey-gxm-optimized.vpk` (SKVT00015) alongside the earlier

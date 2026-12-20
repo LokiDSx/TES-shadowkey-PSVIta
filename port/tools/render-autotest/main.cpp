@@ -113,17 +113,28 @@ std::vector<Anchor> Route(const sk::Zone& zone, std::ostream& out) {
     return anchors;
 }
 
-enum class RouteMode { Standard, Game01, Sweep };
+enum class RouteMode { Standard, Game01, Sweep, DoorClosed, DoorOpen };
 
 std::vector<Anchor> TwiliteRoute(const sk::Zone& zone, RouteMode mode) {
     std::vector<Anchor> anchors;
-    auto append = [&](float x, const char* label) {
+    auto append = [&](float x, const char* label, float y = 15940.0f) {
         sk::Camera camera{};
         camera.x = x;
-        camera.y = 15940.0f;
+        camera.y = y;
         camera.z = zone.FloorHeightAt(camera.x, camera.y) + sk::kEyeHeightOffset;
         anchors.push_back({camera, label});
     };
+    if (mode == RouteMode::DoorClosed || mode == RouteMode::DoorOpen) {
+        const char* label = mode == RouteMode::DoorClosed ? "closed" : "open";
+        append(38.0f * sk::kTileScale, label, 62.27f * sk::kTileScale);
+        append(38.0f * sk::kTileScale, label, 63.98f * sk::kTileScale);
+        append(34.0f * sk::kTileScale, label, 61.2f * sk::kTileScale);
+        append(40.0f * sk::kTileScale, label, 62.27f * sk::kTileScale);
+        append(41.0f * sk::kTileScale, label, 62.27f * sk::kTileScale);
+        append(44.5f * sk::kTileScale, label, 62.27f * sk::kTileScale);
+        anchors.back().camera.yaw = kTurn * 0.5f;
+        return anchors;
+    }
     append(810.0f, "game01");
     if (mode == RouteMode::Sweep) {
         for (float x = 810.0f + sk::kTileScale; x < 44 * sk::kTileScale; x += sk::kTileScale)
@@ -146,6 +157,14 @@ auto MarkDoor(Entity& entity, bool door, int) -> decltype(entity.isDoor = door, 
 
 template <class Entity>
 void MarkDoor(Entity&, bool, long) {}
+
+template <class Entity>
+auto SetDoorClosed(Entity& entity, bool closed, int) -> decltype(entity.doorClosed = closed, void()) {
+    entity.doorClosed = closed;
+}
+
+template <class Entity>
+void SetDoorClosed(Entity&, bool, long) {}
 
 struct Point { double x, y; };
 
@@ -265,7 +284,12 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
         placed.rotA = Radians(e.rotARaw);
         placed.rotB = Radians(e.rotBRaw);
         placed.scale = e.scaleRaw ? e.scaleRaw / 256.0f : 1.0f;
-        if (diagnostic) MarkDoor(placed, type->category == 11, 0);
+        if (type->category == 11) {
+            MarkDoor(placed, true, 0);
+            const bool opened = mode == RouteMode::DoorOpen && e.name == "4a_left";
+            SetDoorClosed(placed, !opened, 0);
+            if (opened) placed.yaw = Yaw(static_cast<uint16_t>(e.yawRaw - 16384));
+        }
         entities.push_back(placed);
         objects.push_back({i, e.typeId, Clean(type->name), {}});
     }
@@ -280,8 +304,11 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
         size_t index = 0;
         float error = 0.125f;
     };
-    std::array<Target, 3> targets{{
+    std::array<Target, 6> targets{{
         {"torch_south", 30.5f, 60.03f}, {"torch_north", 30.5f, 64.97f},
+        {"torch_behind", 58.5f, 17656.0f / sk::kTileScale},
+        {"torch_front_north", 10424.0f / sk::kTileScale, 16632.0f / sk::kTileScale},
+        {"torch_front_south", 10554.0f / sk::kTileScale, 15368.0f / sk::kTileScale},
         {"4a_left", 0.0f, 0.0f},
     }};
     for (auto& target : targets) target.index = entities.size();
@@ -289,8 +316,8 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
         for (size_t i = 0; i < entities.size(); ++i) {
             const auto& placed = entities[i];
             const auto& source = zone.entities()[objects[i].placement];
-            if (source.name == "4a_left") targets[2].index = i;
-            for (size_t torch = 0; torch < 2; ++torch) {
+            if (source.name == "4a_left") targets.back().index = i;
+            for (size_t torch = 0; torch + 1 < targets.size(); ++torch) {
                 auto& target = targets[torch];
                 const float error = std::hypot(placed.x / sk::kTileScale - target.x,
                                                placed.y / sk::kTileScale - target.y);
@@ -307,13 +334,16 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
             }
         }
     }
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    bool doorChecksPassed = true;
+#endif
     size_t pose = 0;
     for (const auto& anchor : anchors) {
         for (int heading = 0; heading < (diagnostic ? 1 : kHeadings); ++heading) {
             auto camera = anchor.camera;
             camera.yaw += kTurn * heading / kHeadings;
             if (diagnostic) {
-                for (int warmup = 0; warmup < 5; ++warmup) {
+                for (int warmup = 0; warmup < 7; ++warmup) {
                     renderer.RenderGpu(frame, kWidth, kHeight, zone, camera, entities, &models);
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 }
@@ -385,6 +415,31 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
                         out << "\t-\t-";
                     }
                     out << '\n';
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+                    if (mode == RouteMode::DoorClosed || mode == RouteMode::DoorOpen) {
+                        const std::string_view label = target.label;
+                        const bool behind = (label == "torch_behind" &&
+                                             (pose == 0 || pose == 3 || pose == 4)) ||
+                                            (pose == 5 && (label == "torch_south" ||
+                                                           label == "torch_north"));
+                        const bool control = pose == 0 && (label == "torch_front_south" ||
+                                                           label == "torch_front_north" ||
+                                                           label == "4a_left");
+                        if (behind || control) {
+                            const bool expectHidden = behind && mode == RouteMode::DoorClosed;
+                            double coverage = 0.0;
+                            const size_t end = size_t(span.firstVertex) + span.vertexCount;
+                            for (size_t v = span.firstVertex; v < end; v += 3)
+                                coverage += ProjectedArea(&frame.vertices[v]);
+                            const bool passed = expectHidden ? span.vertexCount == 0 : coverage > 0.0;
+                            doorChecksPassed &= passed;
+                            out << "DOOR_CHECK\t" << name << '\t' << pose << '\t' << label << '\t'
+                                << (expectHidden ? "no_vertices" : "positive_coverage") << '\t'
+                                << span.vertexCount << '\t' << coverage << '\t'
+                                << (passed ? "pass" : "fail") << '\n';
+                        }
+                    }
+#endif
                 }
             }
             ++pose;
@@ -423,6 +478,12 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
         out << '\n';
     }
 
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+    if (!doorChecksPassed) {
+        out << "LEVEL\t" << name << "\terror\tdoor_occlusion\n";
+        return false;
+    }
+#endif
     out << "LEVEL\t" << name << "\tok\t" << anchors.size() << '\t' << pose << '\t' << objects.size()
         << '\t' << unresolved << '\t' << aggregate.size() << '\n';
     return true;
@@ -431,7 +492,7 @@ bool Profile(const std::string& root, const std::string& name, sk::ModelArchive&
 
 int main(int argc, char** argv) {
     if (argc < 3 || argc > 4) {
-        std::cerr << "Usage: shadowkey_render_autotest GAME_ROOT REPORT.tsv [ZONE|--twilite-game01|--twilite-sweep]\n";
+        std::cerr << "Usage: shadowkey_render_autotest GAME_ROOT REPORT.tsv [ZONE|--twilite-game01|--twilite-sweep|--twilite-door-closed|--twilite-door-open]\n";
         return 2;
     }
     try {
@@ -439,6 +500,8 @@ int main(int argc, char** argv) {
         RouteMode mode = RouteMode::Standard;
         if (option == "--twilite-game01") mode = RouteMode::Game01;
         if (option == "--twilite-sweep") mode = RouteMode::Sweep;
+        if (option == "--twilite-door-closed") mode = RouteMode::DoorClosed;
+        if (option == "--twilite-door-open") mode = RouteMode::DoorOpen;
         const std::string_view requestedZone = mode == RouteMode::Standard ? option : "twilite";
         std::vector<std::string> names;
         for (const auto& entry : fs::directory_iterator(argv[1])) {
@@ -477,6 +540,11 @@ int main(int argc, char** argv) {
         if (mode != RouteMode::Standard)
             out << "#HEADER\tTARGET\tzone\tpose\ttarget\tmodel\tdistance_tiles\tmodel_vertices"
                    "\tmin_visibility\tmax_visibility\n";
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        if (mode == RouteMode::DoorClosed || mode == RouteMode::DoorOpen)
+            out << "#HEADER\tDOOR_CHECK\tzone\tpose\ttarget\texpected\tmodel_vertices"
+                   "\ttriangle_coverage_px2\tstatus\n";
+#endif
         size_t passed = 0;
         for (const auto& name : names) passed += Profile(argv[1], name, models, types, out, mode);
         out << "SUMMARY\t" << passed << '\t' << names.size() << '\n';

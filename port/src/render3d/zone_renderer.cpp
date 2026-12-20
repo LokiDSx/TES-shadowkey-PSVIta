@@ -572,21 +572,22 @@ constexpr int kDefaultZoomScale = 0x100;
 // Draw-distance scale: fog reaches opaque, the visibility march ends and the
 // Azra placement range ends 1.5x farther out than the original look.
 constexpr float kDrawDistanceScale = 1.5f;
+constexpr float kVitaVisibilityScale = 1.5f;
 
-float FogOpaqueTiles(int fogPercent) {
+float FogOpaqueTiles(int fogPercent, float distanceScale) {
     if (fogPercent <= 0) return 1e9f;
     static const float kScale = static_cast<float>(Zone::FogScaleFor(kDefaultZoomScale));
-    return 15.0f * 4096.0f * 100.0f * kDrawDistanceScale /
+    return 15.0f * 4096.0f * 100.0f * distanceScale /
            (kScale * static_cast<float>(fogPercent));
 }
 
-float FogScalar(float depthWorld, int fogPercent) {
+float FogScalar(float depthWorld, int fogPercent, float distanceScale) {
     static const float kScale = static_cast<float>(Zone::FogScaleFor(kDefaultZoomScale));
     if (fogPercent == 100)
-        return std::clamp(depthWorld * kScale / (256.0f * kDrawDistanceScale), 0.0f, 65535.0f);
+        return std::clamp(depthWorld * kScale / (256.0f * distanceScale), 0.0f, 65535.0f);
     // M123: the Fog setting scales `engine+0x5c8` and nothing else.
     const float scale =
-        kScale * static_cast<float>(fogPercent) / (100.0f * kDrawDistanceScale);
+        kScale * static_cast<float>(fogPercent) / (100.0f * distanceScale);
     return std::clamp(depthWorld * scale / 256.0f, 0.0f, 65535.0f);
 }
 
@@ -598,26 +599,26 @@ float FogScalar(float depthWorld, int fogPercent) {
 // tile caps grown with the area. Capped at 64 tiles (half a map), which is
 // what Off draws.
 Zone::VisibilityTier VisibilityTierForFog(int fogPercent, bool extendRange,
+                                          float distanceScale, int maxSteps,
                                           size_t& softCap, size_t& hardCap) {
     Zone::VisibilityTier tier = Zone::TierFor(kDefaultZoomScale);
     softCap = Zone::kVisibleSoftCap;
     hardCap = Zone::kVisibleHardCap;
-    constexpr int kMaxSteps = 64;
     constexpr int kMinDenseSteps = 10;
     const int base = tier.maxSteps;
     int steps = base;
     if (fogPercent <= 0) {
-        steps = kMaxSteps;
+        steps = maxSteps;
     } else {
         // The fog goes opaque at half the tier's range; the draw-distance
         // scale moves that point out, so the march follows it. Denser fog
         // (the adaptive walk) pulls the edge in behind the opaque point.
-        const float wanted = static_cast<float>(base) * 100.0f * kDrawDistanceScale /
+        const float wanted = static_cast<float>(base) * 100.0f * distanceScale /
                              static_cast<float>(fogPercent);
         steps = static_cast<int>(std::ceil(wanted));
     }
     if (extendRange) steps += 2;
-    steps = std::clamp(steps, fogPercent > 100 ? kMinDenseSteps : 1, kMaxSteps);
+    steps = std::clamp(steps, fogPercent > 100 ? kMinDenseSteps : 1, maxSteps);
     if (steps == base) return tier;
     tier.rayCount = tier.rayCount * steps / base;
     tier.angleStep = tier.angleStep * base / steps;
@@ -631,6 +632,86 @@ Zone::VisibilityTier VisibilityTierForFog(int fogPercent, bool extendRange,
 
 int FogLevelOf(float fogScalar) {
     return std::clamp(static_cast<int>(fogScalar) >> 12, 0, 15);
+}
+
+// A closed leaf defines a portal plane through its thinner horizontal axis.
+// The covered width follows the mesh, including a pivot on the hinge.
+struct ClosedDoorPortal {
+    float nx, ny, plane;
+    float minSide, maxSide, bottom, top;
+    float eyeNormal, eyeSide, eyeZ;
+
+    bool Blocks(float x, float y, float z, float slack = 0.0f) const {
+        const float targetNormal = x * nx + y * ny;
+        const float eyeDistance = plane - eyeNormal;
+        const float rayDepth = targetNormal - eyeNormal;
+        if (std::fabs(eyeDistance) < 1.0f || eyeDistance * rayDepth <= 0.0f ||
+            std::fabs(rayDepth) <= std::fabs(eyeDistance)) return false;
+        const float t = eyeDistance / rayDepth;
+        const float side = eyeSide + t * (-x * ny + y * nx - eyeSide);
+        const float height = eyeZ + t * (z - eyeZ);
+        return side >= minSide - slack && side <= maxSide + slack &&
+               height >= bottom - slack && height <= top + slack;
+    }
+};
+
+std::optional<ClosedDoorPortal> MakeClosedDoorPortal(const Zone& zone, const Camera& camera,
+                                                    const PlacedEntity& door, const Model& model) {
+    if (model.vertsPerFrame == 0 || door.rotA != 0.0f || door.rotB != 0.0f ||
+        door.scale == 0.0f) return std::nullopt;
+    const ModelVertex& first = model.VertexAt(door.frameIndex, 0);
+    float minX = first.x * door.scale, maxX = minX;
+    float minZ = first.z * door.scale, maxZ = minZ;
+    float minY = first.y * door.scale, maxY = minY;
+    for (int i = 1; i < model.vertsPerFrame; ++i) {
+        const ModelVertex& v = model.VertexAt(door.frameIndex, i);
+        minX = std::min(minX, v.x * door.scale);
+        maxX = std::max(maxX, v.x * door.scale);
+        minY = std::min(minY, v.y * door.scale);
+        maxY = std::max(maxY, v.y * door.scale);
+        minZ = std::min(minZ, v.z * door.scale);
+        maxZ = std::max(maxZ, v.z * door.scale);
+    }
+    const float yaw = -(door.yaw + kModelForwardYawOffset);
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    const bool normalIsX = maxX - minX < maxZ - minZ;
+    const float nx = normalIsX ? c : s;
+    const float ny = normalIsX ? -s : c;
+    const float plane = door.x * nx + door.y * ny +
+                        (normalIsX ? (minX + maxX) : (minZ + maxZ)) * 0.5f;
+    const float side = -door.x * ny + door.y * nx;
+    const float minSide = side + (normalIsX ? minZ : -maxX);
+    const float maxSide = side + (normalIsX ? maxZ : -minX);
+    if (maxSide <= minSide || maxY <= minY) return std::nullopt;
+    const float midSide = (minSide + maxSide) * 0.5f;
+    const float midX = plane * nx - midSide * ny, midY = plane * ny + midSide * nx;
+    float bottom = door.z + kEntityDrawZOffset + minY;
+    float top = door.z + kEntityDrawZOffset + maxY;
+    const float floor = zone.CollisionFloorHeightAt(midX, midY, bottom + 128.0f);
+    const float ceiling = zone.CollisionCeilingHeightAt(midX, midY, (bottom + top) * 0.5f);
+    // Close small lintel and threshold gaps in an enclosed storey. A door
+    // in the open or below another storey keeps its mesh's vertical bound.
+    if (floor <= bottom && bottom - floor <= kTileScale) bottom = floor;
+    if (ceiling >= top && ceiling - top <= kTileScale) top = ceiling;
+    return ClosedDoorPortal{nx, ny, plane, minSide, maxSide, bottom, top,
+                            camera.x * nx + camera.y * ny, -camera.x * ny + camera.y * nx,
+                            camera.z};
+}
+
+bool PortalBlocksModel(const ClosedDoorPortal& portal, const PlacedEntity& e, const Model& model,
+                       float radiusWorld) {
+    const float baseZ = e.z + kEntityDrawZOffset;
+    if (model.vertsPerFrame == 0 || e.rotA != 0.0f || e.rotB != 0.0f ||
+        !portal.Blocks(e.x, e.y, baseZ, radiusWorld)) return false;
+    const float yaw = -(e.yaw + kModelForwardYawOffset);
+    const float c = std::cos(yaw), s = std::sin(yaw);
+    for (int i = 0; i < model.vertsPerFrame; ++i) {
+        const ModelVertex& v = model.VertexAt(e.frameIndex, i);
+        const float x = e.x + c * (v.x * e.scale) + s * (v.z * e.scale);
+        const float y = e.y - s * (v.x * e.scale) + c * (v.z * e.scale);
+        if (!portal.Blocks(x, y, baseZ + v.y * e.scale)) return false;
+    }
+    return true;
 }
 
 // M119: the rows [begin, end) of the target one pass may write. The whole
@@ -1738,7 +1819,8 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
                   // frame filled.
                   uint64_t fillSerial = ~uint64_t{0},
                   ZoneRenderer::RecordPhases* ph = nullptr, float fogMix = 1.0f,
-                  float visibility = 1.0f, float visibilityRadius = 0.0f) {
+                  float visibility = 1.0f, float visibilityRadius = 0.0f,
+                  float distanceScale = kDrawDistanceScale) {
     // Chunk-phase instrumentation: `modelBody` times the face loop after
     // the placement matrix. Null `ph` -- every non-chunk caller -- skips
     // the clocks entirely.
@@ -1916,7 +1998,7 @@ void SubmitModel(TriangleSink& sink, const Zone& zone, const Model& model, int s
         out.invW = 1.0f / in.forward;
         out.depthWorld = in.forward * kTileScale;
         out.light = in.light;
-        out.fog = FogScalar(out.depthWorld, fogPercent);
+        out.fog = FogScalar(out.depthWorld, fogPercent, distanceScale);
         out.visibility = visibility;
         if (visibilityRadius > 0.0f) {
             const float distanceSq = in.right * in.right + in.up * in.up +
@@ -2389,6 +2471,14 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // never traced.)
     const auto frameStart = RenderClock::now();  // M126: lastTimings()
     const auto zoneSerial = zone.resourceSerial();
+    const bool sphericalVisibility =
+#ifdef SK_VITA_GXM_OPAQUE_MODELS
+        gpuFrame && !objectProbes;
+#else
+        false;
+#endif
+    const float sceneScale = sphericalVisibility ? kVitaVisibilityScale : 1.0f;
+    const float distanceScale = kDrawDistanceScale * sceneScale;
     if (m_GpuWorkerZone && (!reuseGpuWorkerFrames || m_GpuWorkerZone != &zone ||
                             m_GpuWorkerZoneSerial != zoneSerial)) {
         ReleaseGpuWorkerFrames();
@@ -2466,7 +2556,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     } else {
         size_t softCap = Zone::kVisibleSoftCap, hardCap = Zone::kVisibleHardCap;
         const Zone::VisibilityTier tier = VisibilityTierForFog(
-            fogPercent, (gpuFrame || objectProbes) && extendGpuTerrainRange, softCap, hardCap);
+            fogPercent, (gpuFrame || objectProbes) && extendGpuTerrainRange, distanceScale,
+            sphericalVisibility ? 96 : 64, softCap, hardCap);
         Zone::VisibilityScratch localScratch;
         auto& scratch = reuseVisibilityScratch ? m_RaycastScratch : localScratch;
         zone.RaycastVisibleTiles(camera.x, camera.y, camera.yaw, tier, softCap, hardCap,
@@ -2651,19 +2742,13 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     // denser fog hides models the range would still pay for: at 200% the
     // opaque point is ~6 tiles out. At the default density the 10-tile cap
     // is the smaller one and nothing changes.
-    float modelRangeTiles = 10.0f * kDrawDistanceScale;
-    const float fogOpaqueTiles = FogOpaqueTiles(fogPercent);
+    float modelRangeTiles = 10.0f * distanceScale;
+    const float fogOpaqueTiles = FogOpaqueTiles(fogPercent, distanceScale);
     if (fogPercent > 100) modelRangeTiles = std::min(modelRangeTiles, fogOpaqueTiles);
-    const bool sphericalVisibility =
-#ifdef SK_VITA_GXM_OPAQUE_MODELS
-        gpuFrame && !objectProbes;
-#else
-        false;
-#endif
     // Fog off has no opaque distance. Keep Azra's configured range on
     // that path and use a finite radius elsewhere.
     const float visibilityRadius = fogPercent > 0
-        ? fogOpaqueTiles : (limitModelDistance ? modelRangeTiles : 32.0f);
+        ? fogOpaqueTiles : (limitModelDistance ? modelRangeTiles : 32.0f * sceneScale);
     auto placementDistanceSq = [&](const PlacedEntity& e) {
         const float dx = e.x / kTileScale - camX;
         const float dy = e.y / kTileScale - camY;
@@ -2729,6 +2814,15 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
 
     const auto& entityModels = reuse ? reuse->entityModels : resolvedModels;
     const bool haveEntityModels = models && entityModels.size() == entities.size();
+    std::vector<ClosedDoorPortal> closedDoorPortals;
+    if (sphericalVisibility && haveEntityModels) {
+        for (size_t i = 0; i < entities.size(); ++i) {
+            if (!entities[i].isDoor || !entities[i].doorClosed || !entityModels[i]) continue;
+            if (const auto portal = MakeClosedDoorPortal(zone, camera, entities[i], *entityModels[i])) {
+                closedDoorPortals.push_back(*portal);
+            }
+        }
+    }
 
     enum RangeStatus : uint8_t { WithinRange, SkipModel, AuditModel };
     std::vector<RangeStatus> rangeStatus;
@@ -2846,6 +2940,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
     struct SphereVisibility {
         bool outside = false;
         bool fullyInside = true;
+        bool occluded = false;
     };
     std::vector<SphereVisibility> entitySpheres;
     if (sphericalVisibility && haveEntityModels) entitySpheres.resize(entities.size());
@@ -2867,7 +2962,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         return false;
     };
     if (gpuFrame && !objectProbes && haveEntityModels) {
-        constexpr float kFadeSeconds = 0.45f;
+        const float fadeSeconds = 0.45f * sceneScale;
         const RenderClock::time_point fadeNow = RenderClock::now();
         float dt = 0.0f;
         if (g_entityFadeStarted)
@@ -2908,7 +3003,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
             }
             g_entityFadeKeys[i] = key;
         }
-        const float step = dt / kFadeSeconds;
+        const float step = dt / fadeSeconds;
         for (size_t i = 0; i < entities.size(); ++i) {
             const PlacedEntity& e = entities[i];
             const Model* m = entityModels[i];
@@ -2922,6 +3017,17 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                                     inner >= 0.0f && distanceSq <= inner * inner};
                 if (e.isDoor) {
                     g_entityFade[i] = 1.0f;
+                    continue;
+                }
+                if (!entitySpheres[i].outside) {
+                    for (const ClosedDoorPortal& portal : closedDoorPortals) {
+                        if (!PortalBlocksModel(portal, e, *m, radius * kTileScale)) continue;
+                        entitySpheres[i].occluded = true;
+                        break;
+                    }
+                }
+                if (entitySpheres[i].occluded) {
+                    g_entityFade[i] = 0.0f;
                     continue;
                 }
                 const float tileRadius = (e.rotA != 0.0f || e.rotB != 0.0f) ? radius :
@@ -3139,7 +3245,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                     pv[i].invW = 1.0f / clipped[i].forward;
                     pv[i].depthWorld = clipped[i].forward * kTileScale;
                     pv[i].light = clipped[i].light;
-                    pv[i].fog = FogScalar(pv[i].depthWorld, fogPercent);  // M89, M123
+                    pv[i].fog = FogScalar(pv[i].depthWorld, fogPercent, distanceScale);  // M89, M123
 #ifdef SK_VITA_GXM_VS_TRANSFORM
                     if (sink.gpuViewSpace()) {
                         // View space for the vertex shader; u/v raw.
@@ -3172,7 +3278,8 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                 const Model* model = entityModels[entityIndex];
                 if (!model) continue;
                 const bool sphericalModel = sphericalVisibility;
-                if (sphericalModel && entitySpheres[entityIndex].outside) continue;
+                if (sphericalModel && (entitySpheres[entityIndex].outside ||
+                                       entitySpheres[entityIndex].occluded)) continue;
                 float placementFade = 1.0f;
                 if (!entityFade.empty()) {
                     placementFade = entityFade[entityIndex];
@@ -3275,7 +3382,7 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
                             m_ModelFillSerial, ph, placementFade * boundaryFade,
                             sphericalModel ? placementFade : 1.0f,
                             sphericalModel && !entitySpheres[entityIndex].fullyInside
-                                ? visibilityRadius : 0.0f);
+                                ? visibilityRadius : 0.0f, distanceScale);
                 if (range == AuditModel)
                     auditedVertexCounts[entityIndex] = sink.gpuVertexCount() - first;
                 if (modelSpans) {
@@ -3313,6 +3420,21 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         // effects. Last, like the engine's own draw order, and depth-tested
         // against everything above.
         for (const SpriteBillboard& bb : billboards) {
+            // These are the same four world-space corners as SubmitBillboard's
+            // screen-aligned quad, expressed in the camera right/up basis.
+            const auto cornerBlocked = [&](const ClosedDoorPortal& portal, float side, float up) {
+                return portal.Blocks(bb.x + side * sinYaw + up * cosYaw * sinPitch,
+                                     bb.y - side * cosYaw + up * sinYaw * sinPitch,
+                                     bb.z + up * cosPitch);
+            };
+            const float top = 2.0f * bb.halfHeight;
+            if (std::any_of(closedDoorPortals.begin(), closedDoorPortals.end(),
+                            [&](const ClosedDoorPortal& portal) {
+                                return cornerBlocked(portal, -bb.halfWidth, 0.0f) &&
+                                       cornerBlocked(portal, bb.halfWidth, 0.0f) &&
+                                       cornerBlocked(portal, -bb.halfWidth, top) &&
+                                       cornerBlocked(portal, bb.halfWidth, top);
+                            })) continue;
             SubmitBillboard(sink, bb, camX, camY, camZ, cosYaw, sinYaw,
                             cosPitch, sinPitch, focalX, focalY);
         }    };
