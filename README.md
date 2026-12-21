@@ -55,6 +55,12 @@ Without the data the game says where it looked: the log line
 
 The Vita build draws each simulation tick directly at **25 FPS**.
 
+Optional but recommended: [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker),
+the kernel plugin that lets game apps use the Vita's system-reserved fourth
+CPU core. The render worker asks for that core at start-up; with the plugin
+it gets its own, and without it the call is simply refused and the worker
+keeps running on the three user cores -- the game runs either way.
+
 ### Controls
 
 **PS Vita controls** — left stick walks and sidesteps, right stick turns
