@@ -2961,7 +2961,11 @@ void ZoneRenderer::RenderInternal(Backbuffer* backbufferPtr, GpuFrame* gpuFrame,
         }
         return false;
     };
-    if (gpuFrame && !objectProbes && haveEntityModels) {
+    // The fade is a Vita-side effect (sphericalVisibility is the Vita gate
+    // above): it runs only on the GPU frame, so enabling it on the desktop
+    // would make the GPU path draw something the software path -- which the
+    // m129 parity smoke compares against -- never sees.
+    if (sphericalVisibility && haveEntityModels) {
         const float fadeSeconds = 0.45f * sceneScale;
         const RenderClock::time_point fadeNow = RenderClock::now();
         float dt = 0.0f;
