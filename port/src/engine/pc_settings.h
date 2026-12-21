@@ -42,12 +42,17 @@ constexpr int kFrameRateOriginal = 25;
 constexpr int kFrameRateVSync = -1;
 constexpr int kFrameRateUnlimited = 0;
 #ifdef SK_VITA
-constexpr int kFrameRates[] = {kFrameRateOriginal};
+// The Vita build's own four rates: 15 for the most headroom, 17 and 20
+// in between, 25 -- the original tick rate -- for the smoothest view. The
+// simulation runs on its own 40ms tick either way, so this is pacing only.
+constexpr int kFrameRates[] = {15, 17, 20, 25};
+constexpr int kFrameRateDefaultIndex = 3;  // 25: a clean install keeps the tick rate
 #else
 constexpr int kFrameRates[] = {kFrameRateOriginal, 22,        kFrameRateVSync,
                                30,                 60,        75,
                                120,                144,       165,
                                240,                kFrameRateUnlimited};
+constexpr int kFrameRateDefaultIndex = 0;  // Original (25 FPS)
 #endif
 constexpr int kFrameRateOptionCount =
     static_cast<int>(sizeof(kFrameRates) / sizeof(kFrameRates[0]));
@@ -125,7 +130,7 @@ constexpr int kLookSpeedOptionCount =
 
 struct PcSettings {
     int resolutionIndex = 0;  // into kResolutionScales; 0 = Original
-    int frameRateIndex = 0;   // into kFrameRates; 0 = Original (25 FPS)
+    int frameRateIndex = kFrameRateDefaultIndex;  // into kFrameRates
     int aspectIndex = 1;      // into kAspectRatios; 1 = Auto (a clean install fills the screen)
     int fogIndex = 0;         // into kFogDensities; 0 = Original (M123)
     int mouseLookIndex = 0;   // into kMouseLookSensitivities; 0 = 100% (M125)
@@ -233,9 +238,9 @@ public:
         // the player's own floor, and the port's adaptive fog steps it
         // from there (main.cpp's UpdateAdaptiveFog). Nothing on screen
         // changes it.
-#ifndef SK_VITA
-        kRowFrameRate,
-#endif
+        // Frame Rate: the device's own four rates on the Vita (15/17/20/25),
+        // the PC's long list elsewhere -- same row, same slot either way.
+        kRowFrameRate = 2,
         // Mouse Look (M125) is the desktop's: the device has no mouse to
         // aim with, so on the Vita this same slot carries the port's
         // minimap switch instead -- the slot-sharing kRowRenderer does

@@ -225,7 +225,7 @@ int main(int argc, char** argv) {
         }
 
         // The corner minimap's switch: On on a first run, and the file
-        // keeps it like any other row (the Vita's row 3 is where it is
+        // keeps it like any other row (the Vita's row 4 is where it is
         // shown; desktop builds only reach it through the file).
         {
             sk::PcSettingsStore mm(path);

@@ -4109,11 +4109,20 @@ bool StartFullscreen() {
     return !(fromEnvironment && fromEnvironment[0] == '0');
 }
 
-// The Vita build draws directly on the original 25 Hz simulation tick.
+// The Vita build's frame lock. The Frame Rate row offers the device's own
+// four rates -- 15/17/20/25 (pc_settings.h's kFrameRates) -- and the
+// simulation runs on the original 40ms tick either way, so this is pacing
+// only: 25 draws the tick directly, the lower rates draw the frames between
+// ticks with the camera interpolated (engine/frame_interpolation.h).
+// Anything else reaching here -- a stale cfg written against an older list
+// -- reads as the original 25, so an upgraded install lands on it too.
+// Other builds keep their free choice.
 int LockedFrameRate(int fps) {
 #ifdef SK_VITA
-    (void)fps;
-    return sk::kFrameRateOriginal;
+    for (int i = 0; i < sk::kFrameRateOptionCount; ++i) {
+        if (sk::kFrameRates[i] == fps) return fps;
+    }
+    return sk::kFrameRates[sk::kFrameRateDefaultIndex];
 #else
     return fps;
 #endif
@@ -6043,7 +6052,7 @@ int main(int argc, char** argv) {
                                                    mpNoticeTicks > 0 || !statusLines.empty());
         if (column) sk::CopyColumnOut(layer, sceneLayout.centreX(), nativeColumn);
         // The port's corner minimap: on whenever the full map is off and
-        // the Minimap row (the Vita's row 3) has not turned it off,
+        // the Minimap row (the Vita's row 4) has not turned it off,
         // drawn into the layer at its left edge. Before the text overlays
         // below so a status line or the prompt reads over it, and before
         // the wide layout's column put-back, which only ever touches the

@@ -119,10 +119,17 @@ std::string ResolutionValueText(int scale, int language) {
 }
 
 std::string FrameRateValueText(int fps, int language) {
+#ifdef SK_VITA
+    // The device's four rates read as the number itself: the original 25
+    // is one option among them, not the "Original" label's special case.
+    (void)language;
+    return std::to_string(fps);
+#else
     if (fps == kFrameRateOriginal) return LabelsFor(language).original;
     if (fps == kFrameRateVSync) return "V-Sync";
     if (fps == kFrameRateUnlimited) return LabelsFor(language).unlimited;
     return std::to_string(fps);
+#endif
 }
 
 std::string MouseLookValueText(int percent, int language) {
@@ -237,7 +244,7 @@ bool PcSettingsStore::Save() const {
                  "# resolution: 1 = original 176x208, 0 = auto (follow the window), 2..6 = "
                  "that multiple\n"
                  "# framerate: 25 = original, -1 = v-sync, 0 = unlimited, else frames a second\n"
-                 "#      (the Vita build always uses 25 FPS)\n"
+                 "#      (the Vita build offers 15/17/20/25, 25 by default)\n"
                  "# aspect: 0 = original, -1 = auto (fill the window), else w*100+h "
                  "(1609 = 16:9)\n"
                  "# fog: density in percent of the original, 100 = original, 0 = off -- kept\n"
@@ -251,7 +258,7 @@ bool PcSettingsStore::Save() const {
                  "# god / invisible: the port's cheat switches, 1 = on\n"
                  "# autocenter: 1 = the camera's pitch eases back to level on its own, 0 = it "
                  "holds\n"
-                 "# minimap: 1 = the port's corner minimap shows, 0 = off (the Vita's row 3)\n"
+                 "# minimap: 1 = the port's corner minimap shows, 0 = off (the Vita's row 4)\n"
                  "resolution=%d\nframerate=%d\naspect=%d\nfog=%d\nmouselook=%d\nrenderer=%d\n"
                  "lookspeed=%d\ngod=%d\ninvisible=%d\nautocenter=%d\nminimap=%d\n",
                  settings_.resolutionScale(), settings_.frameRate(), settings_.aspect(),
@@ -269,12 +276,10 @@ std::string PcSettingsStore::RowText(int row, int language) const {
         return std::string(labels.resolution) + ": " +
                ResolutionValueText(settings_.resolutionScale(), language);
     }
-#ifndef SK_VITA
     if (row == kRowFrameRate) {
         return std::string(labels.frameRate) + ": " +
                FrameRateValueText(settings_.frameRate(), language);
     }
-#endif
     if (row == kRowAspect) {
         return std::string(labels.aspect) + ": " + AspectValueText(settings_.aspect(), language);
     }
@@ -316,10 +321,8 @@ std::string PcSettingsStore::RowText(int row, int language) const {
 void PcSettingsStore::Cycle(int row, int delta) {
     if (row == kRowResolution) {
         settings_.resolutionIndex = Wrap(settings_.resolutionIndex + delta, kResolutionOptionCount);
-#ifndef SK_VITA
     } else if (row == kRowFrameRate) {
         settings_.frameRateIndex = Wrap(settings_.frameRateIndex + delta, kFrameRateOptionCount);
-#endif
     } else if (row == kRowAspect) {
         settings_.aspectIndex = Wrap(settings_.aspectIndex + delta, kAspectOptionCount);
     } else if (row == kRowMouseLook) {

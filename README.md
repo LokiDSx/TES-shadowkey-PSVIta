@@ -53,7 +53,12 @@ them, and `ux0:data/shadowkey/` itself is created on the first launch.
 Without the data the game says where it looked: the log line
 `shadowkey-port: no game data found` prints the path it wanted.
 
-The Vita build draws each simulation tick directly at **25 FPS**.
+**Port Settings → Frame Rate** picks how often the 3D view is drawn:
+**15**, **17**, **20** or **25 FPS** (25 by default). The simulation keeps
+its original 40 ms tick either way -- the choice only paces the drawing,
+and the lower rates show the frames between ticks with the camera
+interpolated. 25 draws each tick directly and is the smoothest; 15 gives
+the most headroom.
 
 Optional but recommended: [CapUnlocker](https://github.com/GrapheneCt/CapUnlocker),
 the kernel plugin that lets game apps use the Vita's system-reserved fourth
