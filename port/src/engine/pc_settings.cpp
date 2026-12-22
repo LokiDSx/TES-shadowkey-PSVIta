@@ -168,6 +168,11 @@ bool PcSettingsStore::Load() {
     if (!f) return false;
 #endif
     char line[128];
+#ifdef SK_VITA
+    // The Aspect Ratio lift's marker (see the end of Load): a file written
+    // before the row defaulted to Auto has no such line in it.
+    bool aspectDefaultSeen = false;
+#endif
     while (std::fgets(line, sizeof(line), f)) {
         char key[64] = {};
         int value = 0;
@@ -221,9 +226,21 @@ bool PcSettingsStore::Load() {
             settings_.autoCenter = value != 0;
         } else if (std::strcmp(key, "minimap") == 0) {
             settings_.minimap = value != 0;
+#ifdef SK_VITA
+        } else if (std::strcmp(key, "aspectdefault") == 0) {
+            aspectDefaultSeen = true;
+#endif
         }
     }
     std::fclose(f);
+#ifdef SK_VITA
+    // A file from before the Aspect Ratio row defaulted to Auto (V1.3)
+    // still holds the old default, 0 = Original, and it would read as a
+    // choice the player never made. Lift it to Auto once; Save() writes
+    // the marker from then on, so a value picked in the row afterwards is
+    // left alone.
+    if (!aspectDefaultSeen && settings_.aspectIndex == 0) settings_.aspectIndex = 1;
+#endif
     return true;
 }
 
@@ -266,6 +283,11 @@ bool PcSettingsStore::Save() const {
                  settings_.lookSpeedPercent(), settings_.godMode ? 1 : 0,
                  settings_.invisible ? 1 : 0, settings_.autoCenter ? 1 : 0,
                  settings_.minimap ? 1 : 0);
+#ifdef SK_VITA
+    // Load's marker for the Aspect Ratio lift: from the first save on, the
+    // file's aspect value is the player's own pick, never the old default.
+    std::fprintf(f, "aspectdefault=1\n");
+#endif
     std::fclose(f);
     return true;
 }
